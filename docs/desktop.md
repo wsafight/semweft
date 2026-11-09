@@ -2,7 +2,7 @@
 
 > 本文：审查闭环、视图与实现约束。 [返回文档索引](../semweft.md)
 
-**当前实现**：macOS 本地代码分析工作台，使用 GPUI 0.2.2 + gpui-rsx 0.11.0。桌面持有常驻服务 lease，通过本地 IPC 按页查询，可取消捕获、导航和分析任务。11 个页面包含交互调用/依赖图、完整 Base/Head 源码与定义导航、行对齐 diff 和批注、验证/测试/架构工作流、正式本地审查请求、七种深入查询、工作区/文件标签和会话布局恢复。源码来自不可变 manifest，跳转校验对应侧的哈希和 UTF-8 坐标。应用包内含引擎和示例，运行时独立于开发仓库及 Python；安装工具支持本地校验、升级和回滚。具体范围和验证入口见[桌面工作台说明](../crates/semweft-desktop/README.md)。
+**当前实现**：macOS 本地代码分析工作台，使用 GPUI 0.2.2 + gpui-rsx 0.12.1。桌面持有常驻服务 lease，通过本地 IPC 按页查询，可取消捕获、导航和分析任务。11 个页面包含交互调用/依赖图、完整 Base/Head 源码与定义导航、行对齐 diff 和批注、验证/测试/架构工作流、正式本地审查请求、七种深入查询、工作区/文件标签和会话布局恢复。源码来自不可变 manifest，跳转校验对应侧的哈希和 UTF-8 坐标。应用包内含引擎和示例，运行时独立于开发仓库及 Python；安装工具支持本地校验、升级和回滚。具体范围和验证入口见[桌面工作台说明](../crates/semweft-desktop/README.md)。
 
 当前桌面 UI 统一 11 页的导航、工具栏与内容布局；节点和交互使用 RSX，有向边使用 GPUI canvas。图显示最多 160 个可达节点及隐藏数量，保留候选/过期样式，支持手动布局、鸟瞰和位置保存。人工请求由 `review create` 创建并固定报告，桌面可逐项处理发现和源码批注；事件带 revision 并可由 `get_review_result` 读取。`review wait` 是 60 秒内有界轮询，不提供推送通知。记录是本地审查证据，不是数字签名或发布门禁。
 
@@ -64,3 +64,10 @@ MCP 提供只读的查询与核验接口，代码修改由 Agent 的其他工具
 - 图视图基于 GPUI canvas 连线和 RSX 节点；确定性分层布局、节点上限、循环和聚合逻辑位于桌面纯数据模块，SVG 导出复用该模型。尚未提取公共布局 crate，也没有力导向布局和万节点交互承诺
 
 - gpui 和 gpui-rsx 版本严格锁定；升级后先改造受影响代码并跑消费端及原生视图回归，再清理已解决反馈。发布包目前使用 ad-hoc 签名，尚未实现 Developer ID 公证、自动更新及 Windows/Linux 桌面交付
+
+## 6. 最终验证记录（2026-11-09）
+
+- 桌面 54 项测试通过，其中包含 5 项 RSX 消费端回归；桌面格式检查及 `clippy --all-targets -- -D warnings` 通过。Cargo 仍显示 GPUI 上游 `block 0.1.6`、`proc-macro-error2 2.0.1` 的 future-incompatibility 提示。
+- 使用锁定 GPUI 0.2.2、gpui-rsx/gpui-rsx-core 0.12.1 重新构建并 ad-hoc 签名的应用包，原生文本、完整 UI、常驻服务、固定源码和调用/引用导航五项检查均通过并正常退出。UI 覆盖 11 页、对齐 diff、图布局/鸟瞰图、七种深入查询、Base/Head 导航、IME 与异步分析。
+- 固定快照夹具由应用包在同一个全新隔离 `SEMWEFT_CACHE_DIR`、`SEMWEFT_CONFIG_DIR` 和 `SEMWEFT_DESKTOP_DATA_DIR` 运行时捕获并查询；没有为跨空缓存的旧快照放宽校验。长路径回退 IPC 名称包含缓存身份，避免同一工作区的隔离缓存意外共享 daemon。
+- 发布脚本 28 项 Python 回归通过。两份锁文件 `cargo audit` 未发现漏洞；桌面仍有 11 项已允许、来自 GPUI 依赖树的 unmaintained 提示，没有 yanked 包。

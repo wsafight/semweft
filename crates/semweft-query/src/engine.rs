@@ -514,14 +514,36 @@ impl Engine {
     /// The caller holds `writer` before locking state, so no other publication
     /// can overtake the captured batch while filesystem work runs without state.
     fn persist<'a>(&'a self, state: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>> {
-        self.persist_using(state, |store, latest, updates| {
+        self.persist_with_deadline(state, crate::query::operation_deadline())
+    }
+
+    fn persist_with_deadline<'a>(
+        &'a self,
+        state: MutexGuard<'a, State>,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'a, State>> {
+        self.persist_using_with_deadline(state, deadline, |store, latest, updates| {
             store.commit(latest, updates).map(|_| ())
         })
     }
 
+    #[cfg(test)]
     fn persist_using<'a>(
         &'a self,
+        state: MutexGuard<'a, State>,
+        commit: impl FnOnce(
+            &mut SnapshotStore,
+            Option<semweft_store::ViewKey>,
+            &[PublicationRef<'_>],
+        ) -> Result<()>,
+    ) -> Result<MutexGuard<'a, State>> {
+        self.persist_using_with_deadline(state, crate::query::operation_deadline(), commit)
+    }
+
+    fn persist_using_with_deadline<'a>(
+        &'a self,
         mut state: MutexGuard<'a, State>,
+        deadline: Instant,
         commit: impl FnOnce(
             &mut SnapshotStore,
             Option<semweft_store::ViewKey>,
@@ -561,11 +583,13 @@ impl Engine {
                 reference_gaps: gaps,
             })
             .collect();
+        crate::query::check_deadline(deadline)?;
         let result = commit(&mut store, latest, &borrowed);
-        state = self.state.locked();
+        state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
         // Failed commits retain reusable object caches and all dirty publications.
         state.store = store;
         result?;
+        crate::query::check_deadline(deadline)?;
         state.dirty_extra.clear();
         state.coordinator.retain_refresh_roots();
         let resident: BTreeSet<_> = state
@@ -582,8 +606,9 @@ impl Engine {
             drop(updates);
             let mut store = state.store.clone();
             drop(state);
+            crate::query::check_deadline(deadline)?;
             let result = store.gc_with_budget(keep_last.unwrap_or(usize::MAX), max_disk_bytes);
-            state = self.state.locked();
+            state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
             state.store = store;
             result?;
         }
@@ -592,38 +617,66 @@ impl Engine {
 
     /// Single writer for capture, syntax publication and persisted views.
     pub fn scan(&self, force: bool) -> Result<Arc<AnalysisView>> {
-        self.scan_inner(force, true)
+        self.scan_with_deadline(force, crate::query::operation_deadline())
     }
-    fn scan_inner(&self, force: bool, semantic: bool) -> Result<Arc<AnalysisView>> {
-        self.scan_using(force, semantic, true, |resolved, backend, verify| {
-            self.capture_cache
-                .lock()
-                .unwrap()
-                .capture(resolved, backend, verify)
-        })
+    pub fn scan_with_deadline(&self, force: bool, deadline: Instant) -> Result<Arc<AnalysisView>> {
+        self.scan_inner_with_deadline(force, true, deadline)
+    }
+    fn scan_inner_with_deadline(
+        &self,
+        force: bool,
+        semantic: bool,
+        deadline: Instant,
+    ) -> Result<Arc<AnalysisView>> {
+        self.scan_using_with_deadline(
+            force,
+            semantic,
+            true,
+            deadline,
+            |resolved, backend, verify| {
+                crate::query::lock_bounded(&self.capture_cache, deadline, "capture cache")?
+                    .capture(resolved, backend, verify)
+            },
+        )
     }
     pub fn invalidate_inputs(&self, paths: &[PathBuf], full: bool) {
         self.capture_cache.locked().invalidate(paths, full);
     }
     pub fn scan_incremental(&self) -> Result<Arc<AnalysisView>> {
-        self.scan_using(false, true, false, |resolved, backend, verify| {
-            self.capture_cache
-                .lock()
-                .unwrap()
+        let deadline = crate::query::operation_deadline();
+        self.scan_using_with_deadline(false, true, false, deadline, |resolved, backend, verify| {
+            crate::query::lock_bounded(&self.capture_cache, deadline, "capture cache")?
                 .capture(resolved, backend, verify)
         })
     }
+    #[cfg(test)]
     fn scan_using(
         &self,
         force: bool,
         semantic: bool,
         first_capture_verifies_content: bool,
+        capture: impl FnMut(&Resolved, &str, bool) -> Result<workspace::Capture>,
+    ) -> Result<Arc<AnalysisView>> {
+        self.scan_using_with_deadline(
+            force,
+            semantic,
+            first_capture_verifies_content,
+            crate::query::operation_deadline(),
+            capture,
+        )
+    }
+    fn scan_using_with_deadline(
+        &self,
+        force: bool,
+        semantic: bool,
+        first_capture_verifies_content: bool,
+        deadline: Instant,
         mut capture: impl FnMut(&Resolved, &str, bool) -> Result<workspace::Capture>,
     ) -> Result<Arc<AnalysisView>> {
         let _timing = crate::timing::Timing::new("scan");
-        let _writer = self.writer.locked();
+        let _writer = crate::query::lock_bounded(&self.writer, deadline, "snapshot writer")?;
         let (previous_config, backend, previous_view, previous_diagnostics) = {
-            let state = self.state.locked();
+            let state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
             (
                 state.resolved.clone(),
                 state.backend.clone(),
@@ -631,16 +684,21 @@ impl Engine {
                 state.capture_diagnostics.clone(),
             )
         };
+        crate::query::check_deadline(deadline)?;
         let updated = config::resolve(
             Some(&previous_config.root),
             previous_config.config_path.as_deref(),
         )?;
+        crate::query::check_deadline(deadline)?;
         if updated.index_dir != previous_config.index_dir {
             bail!("config_conflict: index.directory changed; stop the daemon before reconnecting");
         }
         let captured = {
             let _timing = crate::timing::Timing::new("capture");
-            capture(&updated, &backend, first_capture_verifies_content)?
+            crate::query::check_deadline(deadline)?;
+            let captured = capture(&updated, &backend, first_capture_verifies_content)?;
+            crate::query::check_deadline(deadline)?;
+            captured
         };
         let reusable = previous_view.filter(|previous| {
             previous.snapshot.manifest == captured.manifest
@@ -653,12 +711,13 @@ impl Engine {
         });
         let syntax = if reusable.is_none() {
             let _timing = crate::timing::Timing::new("parse");
-            Some(
-                self.parser
-                    .locked()
-                    .analyze(&captured.manifest)
-                    .map_err(anyhow::Error::msg)?,
-            )
+            let mut parser = crate::query::lock_bounded(&self.parser, deadline, "syntax parser")?;
+            crate::query::check_deadline(deadline)?;
+            let syntax = parser
+                .analyze(&captured.manifest)
+                .map_err(anyhow::Error::msg)?;
+            crate::query::check_deadline(deadline)?;
+            Some(syntax)
         } else {
             None
         };
@@ -670,9 +729,13 @@ impl Engine {
                 "verify_metadata"
             };
             let _timing = crate::timing::Timing::new(stage);
-            capture(&updated, &backend, verify_content)?
+            crate::query::check_deadline(deadline)?;
+            let verified = capture(&updated, &backend, verify_content)?;
+            crate::query::check_deadline(deadline)?;
+            verified
         };
         let checked_config = config::resolve(Some(&updated.root), updated.config_path.as_deref())?;
+        crate::query::check_deadline(deadline)?;
         if verified.manifest != captured.manifest
             || verified.diagnostics != captured.diagnostics
             || checked_config.analysis_hash() != updated.analysis_hash()
@@ -680,7 +743,7 @@ impl Engine {
             return Err(InputsChanged.into());
         }
         let trusted = updated.trusted()?;
-        let mut state = self.state.locked();
+        let mut state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
         state.resolved = updated;
         let limits = (
             state.resolved.config.index.query_cache_views,
@@ -699,7 +762,9 @@ impl Engine {
             .map(|v| v.snapshot.snapshot_id.clone());
         let semantic_base = state.coordinator.latest_current();
         let view = if let Some(mut syntax) = syntax {
-            syntax.diagnostics.extend(captured.diagnostics.iter().cloned());
+            syntax
+                .diagnostics
+                .extend(captured.diagnostics.iter().cloned());
             if !trusted {
                 syntax.diagnostics.push(Diagnostic { code:"semantic_untrusted".into(), file:None, message:"Resident semantic tool execution is blocked; verified imported evidence remains queryable. Authorize execution with semweft trust --accept-build-execution".into() });
             }
@@ -762,7 +827,9 @@ impl Engine {
         }
         // Also retries an earlier failed publication. An unchanged successful
         // scan performs no object or catalog writes.
-        state = self.persist(state)?;
+        crate::query::check_deadline(deadline)?;
+        state = self.persist_with_deadline(state, deadline)?;
+        crate::query::check_deadline(deadline)?;
         let trusted = state.resolved.trusted()?;
         if force && trusted {
             state.force_refresh = true;
@@ -1140,10 +1207,12 @@ impl Engine {
     /// The latest published snapshot without refreshing or loading anything.
     pub fn latest_snapshot(&self) -> Option<(String, u64)> {
         let state = self.state.locked();
-        state
-            .coordinator
-            .latest()
-            .map(|view| (view.snapshot.snapshot_id.clone(), view.epochs.semantic_epoch))
+        state.coordinator.latest().map(|view| {
+            (
+                view.snapshot.snapshot_id.clone(),
+                view.epochs.semantic_epoch,
+            )
+        })
     }
 
     pub fn status(&self, args: &Value) -> Result<Value> {
@@ -1181,8 +1250,9 @@ impl Engine {
             return self.import_scip(args, deadline);
         }
         let syntax_only = args["syntax_only"].as_bool() == Some(true);
-        let initial =
-            retry_input_changes(deadline, || self.scan_inner(!syntax_only, !syntax_only))?;
+        let initial = retry_input_changes(deadline, || {
+            self.scan_inner_with_deadline(!syntax_only, !syntax_only, deadline)
+        })?;
         if args["syntax_only"].as_bool() == Some(true) {
             let mut result = self.status(&json!({"snapshot_id":initial.snapshot.snapshot_id}))?;
             if args["export_manifest"] == true {
@@ -1232,29 +1302,24 @@ impl Engine {
     }
 
     fn import_scip(&self, args: &Value, deadline: Instant) -> Result<Value> {
-        let _semantic = loop {
-            crate::query::check_cancelled()?;
-            if Instant::now() >= deadline {
-                bail!("timeout: waiting for semantic writer");
-            }
-            if let Ok(guard) = self.semantic_gate.try_lock() {
-                break guard;
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
+        let _semantic =
+            crate::query::lock_bounded(&self.semantic_gate, deadline, "semantic writer")?;
         let index_goal = args["index_goal"]
             .as_u64()
             .unwrap_or_else(|| self.state.locked().index_requested);
         let scip = args["scip"]
             .as_str()
             .context("invalid_argument: SCIP index path required")?;
-        let (index, backend) = crate::scip::load(Path::new(scip))?;
-        let expected: Value = serde_json::from_slice(&fs::read(
-            args["scip_manifest"]
-                .as_str()
-                .context("invalid_argument: SCIP source manifest required")?,
-        )?)?;
-        let initial = self.scan_inner(false, false)?;
+        let (index, backend) = crate::scip::load_with_deadline(Path::new(scip), deadline)?;
+        let expected = crate::scip::load_manifest(
+            Path::new(
+                args["scip_manifest"]
+                    .as_str()
+                    .context("invalid_argument: SCIP source manifest required")?,
+            ),
+            deadline,
+        )?;
+        let initial = self.scan_inner_with_deadline(false, false, deadline)?;
         if crate::scip::source_manifest(&initial.snapshot) != expected {
             bail!(
                 "content_mismatch: SCIP source manifest does not match captured source and analysis configuration"
@@ -1265,7 +1330,7 @@ impl Engine {
         let (mut batch, references, gaps) =
             crate::scip::analyze(&index, &initial.snapshot, &backend, deadline)?;
         self.state.locked().backend = backend.clone();
-        let view = self.scan_inner(false, false)?;
+        let view = self.scan_inner_with_deadline(false, false, deadline)?;
         if crate::scip::source_manifest(&view.snapshot) != expected {
             bail!("content_mismatch: inputs changed during SCIP import");
         }
@@ -1293,8 +1358,9 @@ impl Engine {
         {
             bail!("content_mismatch: disk inputs changed during SCIP import");
         }
-        let _writer = self.writer.locked();
-        let mut state = self.state.locked();
+        let _writer = crate::query::lock_bounded(&self.writer, deadline, "snapshot writer")?;
+        crate::query::check_deadline(deadline)?;
+        let mut state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
         let published = state
             .coordinator
             .complete(&ticket, batch)
@@ -1305,7 +1371,7 @@ impl Engine {
             state.force_refresh = false;
         }
         state.index_completed = state.index_completed.max(index_goal);
-        state = self.persist(state)?;
+        state = self.persist_with_deadline(state, deadline)?;
         self.changed.notify_all();
         drop(state);
         let mut result = self.status(&json!({"snapshot_id":published.snapshot.snapshot_id}))?;
@@ -1409,12 +1475,21 @@ impl Engine {
     }
 
     pub fn publish_revision(&self, manifest: Manifest) -> Result<StoredView> {
+        self.publish_revision_with_deadline(manifest, crate::query::operation_deadline())
+    }
+
+    pub fn publish_revision_with_deadline(
+        &self,
+        manifest: Manifest,
+        deadline: Instant,
+    ) -> Result<StoredView> {
         // Revision syntax views use the same monotonic epoch allocator and persistence.
-        let _writer = self.writer.locked();
-        let mut state = self.state.locked();
+        let _writer = crate::query::lock_bounded(&self.writer, deadline, "snapshot writer")?;
+        crate::query::check_deadline(deadline)?;
+        let mut state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
         if let Some(version) = state.store.reusable(&manifest) {
             let view = state.load_version(&version)?;
-            return self.reuse_revision(state, view, manifest);
+            return self.reuse_revision(state, view, manifest, deadline);
         }
         if let Some(view) = state
             .coordinator
@@ -1437,7 +1512,7 @@ impl Engine {
             })
             .cloned()
         {
-            return self.reuse_revision(state, view, manifest);
+            return self.reuse_revision(state, view, manifest, deadline);
         }
         if let Some(view) = state
             .coordinator
@@ -1450,13 +1525,12 @@ impl Engine {
             return state.stored_view(view);
         }
         drop(state);
-        let syntax = self
-            .parser
-            .lock()
-            .unwrap()
-            .analyze(&manifest)
-            .map_err(anyhow::Error::msg)?;
-        let mut state = self.state.locked();
+        let mut parser = crate::query::lock_bounded(&self.parser, deadline, "syntax parser")?;
+        crate::query::check_deadline(deadline)?;
+        let syntax = parser.analyze(&manifest).map_err(anyhow::Error::msg)?;
+        crate::query::check_deadline(deadline)?;
+        drop(parser);
+        let mut state = crate::query::lock_bounded(&self.state, deadline, "query state")?;
         let old = state.coordinator.latest();
         let view = state
             .coordinator
@@ -1482,7 +1556,7 @@ impl Engine {
                 .select_latest(&old.snapshot.snapshot_id, old.epochs.semantic_epoch)
                 .map_err(anyhow::Error::msg)?;
         }
-        state = self.persist(state)?;
+        state = self.persist_with_deadline(state, deadline)?;
         if state
             .coordinator
             .latest()
@@ -1498,7 +1572,9 @@ impl Engine {
         mut state: MutexGuard<'_, State>,
         view: Arc<AnalysisView>,
         mut manifest: Manifest,
+        deadline: Instant,
     ) -> Result<StoredView> {
+        crate::query::check_deadline(deadline)?;
         let previous_mapping =
             serde_json::to_value(crate::services::configured(&view.snapshot.manifest)?)?;
         let desired_mapping = serde_json::to_value(crate::services::configured(&manifest)?)?;
@@ -1567,7 +1643,8 @@ impl Engine {
                 )
                 .map_err(anyhow::Error::msg)?;
         }
-        drop(self.persist(state)?);
+        crate::query::check_deadline(deadline)?;
+        drop(self.persist_with_deadline(state, deadline)?);
         Ok(stored)
     }
 }

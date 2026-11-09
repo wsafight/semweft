@@ -174,3 +174,117 @@ fn review_binds_diff_snapshots_rules_and_invalidates_after_edits() {
     );
     engine.shutdown();
 }
+
+#[test]
+fn approvals_with_added_or_removed_current_rules_are_superseded() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"review-rules\"\nversion=\"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("semweft.toml"),
+        "schema_version=\"0.1\"\n[index]\ndirectory=\"index\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn entry() {}\n").unwrap();
+    let resolved = config::resolve(Some(root), None).unwrap();
+    let engine = Engine::new(resolved.clone()).unwrap();
+    let base = engine.scan(false).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn entry() { let updated = 1; }\n",
+    )
+    .unwrap();
+    let service = QueryService::new(engine.clone());
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let report = service.execute("agent_verify",json!({"diff":{"base":{"kind":"snapshot","snapshot_id":base.snapshot.snapshot_id,"semantic_epoch":0},"head":{"kind":"workspace"}},"limit":1000}),deadline()).unwrap();
+
+    let current_record =
+        reviews::save(&resolved, report.clone(), "approve", "current rules").unwrap();
+    let current = service
+        .execute(
+            "get_review_result",
+            json!({"review_id":current_record["review_id"]}),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(current["review"]["validity"]["approval_applies"], true);
+
+    // Records written before canonical registry binding remain readable, but cannot
+    // prove that they cover the current rule set and are safely superseded.
+    let mut legacy = current_record;
+    legacy.as_object_mut().unwrap().remove("review_id");
+    legacy["rule_bindings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("registry");
+    let legacy_id = semweft_core::identity("review", &[&legacy.to_string()]);
+    legacy["review_id"] = json!(legacy_id);
+    fs::write(
+        resolved
+            .index_dir
+            .join("reviews")
+            .join(format!("{legacy_id}.json")),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let legacy = service
+        .execute(
+            "get_review_result",
+            json!({"review_id":legacy_id}),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(legacy["review"]["validity"]["rules_match"], false);
+    assert_eq!(legacy["review"]["validity"]["approval_applies"], false);
+
+    // Old persisted records contain only the rules known when they were created.
+    // A missing entry therefore models a rule added after the approval.
+    let mut before_addition = report.clone();
+    before_addition["verification"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let added = reviews::save(&resolved, before_addition.clone(), "approve", "old rules").unwrap();
+    let added = service
+        .execute(
+            "get_review_result",
+            json!({"review_id":added["review_id"]}),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(added["review"]["validity"]["rules_match"], false);
+    assert_eq!(added["review"]["validity"]["approval_applies"], false);
+    let request = reviews::create(&resolved, before_addition, "Old rule set").unwrap();
+    let request = service
+        .execute(
+            "get_review_result",
+            json!({"review_id":request["review_id"]}),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(request["review"]["state"], "superseded");
+    assert_eq!(request["review"]["validity"]["approval_applies"], false);
+
+    // An unknown old entry models a rule removed from the current registry.
+    let mut before_removal = report;
+    before_removal["verification"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"retired_rule","version":"0.1"}));
+    let removed = reviews::save(&resolved, before_removal, "approve", "retired rules").unwrap();
+    let removed = service
+        .execute(
+            "get_review_result",
+            json!({"review_id":removed["review_id"]}),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(removed["review"]["validity"]["rules_match"], false);
+    assert_eq!(removed["review"]["validity"]["approval_applies"], false);
+    engine.shutdown();
+}

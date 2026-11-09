@@ -184,6 +184,59 @@ impl Drop for Workspace {
     }
 }
 
+#[cfg(unix)]
+fn idle_daemon_connection(ws: &Workspace) -> (std::os::unix::net::UnixStream, fs::File) {
+    let cache = fs::read_dir(ws.temp.path().join("cache/workspaces"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let endpoint: Value =
+        serde_json::from_slice(&fs::read(cache.join("endpoint.json")).unwrap()).unwrap();
+    let stream =
+        std::os::unix::net::UnixStream::connect(endpoint["endpoint"].as_str().unwrap()).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cache.join("daemon.lock"))
+        .unwrap();
+    (stream, lock)
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_handshake_does_not_permanently_prevent_idle_shutdown() {
+    let ws = Workspace::new();
+    fs::write(
+        ws.root.join("semweft.toml"),
+        "schema_version=\"0.1\"\n[daemon]\nidle_timeout_ms=100\n",
+    )
+    .unwrap();
+    ws.ok(&["status"]);
+    let (_idle, lock) = idle_daemon_connection(&ws);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if lock.try_lock().is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an empty handshake kept the idle daemon alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_handshake_does_not_permanently_prevent_explicit_stop() {
+    let ws = Workspace::new();
+    ws.ok(&["status"]);
+    let (_idle, _lock) = idle_daemon_connection(&ws);
+    ws.stop_and_wait();
+}
+
 #[test]
 fn impls_traits_and_methods_report_scope_counts_and_inherited_defaults() {
     let ws = Workspace::implementations();

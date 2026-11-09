@@ -15,10 +15,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 thread_local! {static REQUEST_CANCEL:RefCell<Option<Arc<AtomicBool>>>=const {RefCell::new(None)};}
 thread_local! {static REQUEST_DEADLINE:RefCell<Option<Instant>>=const {RefCell::new(None)};}
@@ -29,6 +30,36 @@ pub fn bound_deadline(deadline: Instant) -> Instant {
             .map_or(deadline, |request| deadline.min(request))
     })
 }
+
+/// Compatibility entry points which predate explicit query deadlines still get
+/// a finite budget and inherit the registered request's tighter deadline.
+pub(crate) fn operation_deadline() -> Instant {
+    bound_deadline(Instant::now() + Duration::from_secs(60))
+}
+
+/// Poll locks which can be held across capture, parsing, or persistence. A
+/// post-operation deadline check alone cannot release a query stuck on `lock()`.
+pub(crate) fn lock_bounded<'a, T>(
+    mutex: &'a Mutex<T>,
+    deadline: Instant,
+    stage: &str,
+) -> Result<MutexGuard<'a, T>> {
+    loop {
+        check_cancelled()?;
+        if Instant::now() >= deadline {
+            bail!("timeout: waiting for {stage}");
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
 pub fn check_cancelled() -> Result<()> {
     if REQUEST_CANCEL.with(|flag| {
         flag.borrow()
@@ -118,6 +149,13 @@ impl Drop for CancelGuard {
     fn drop(&mut self) {
         REQUEST_CANCEL.with(|flag| *flag.borrow_mut() = None);
         REQUEST_DEADLINE.with(|current| *current.borrow_mut() = None);
+    }
+}
+
+struct DeadlineGuard(Option<Instant>);
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        REQUEST_DEADLINE.with(|current| *current.borrow_mut() = self.0);
     }
 }
 
@@ -403,6 +441,9 @@ impl QueryService {
     }
     pub fn execute(&self, tool: &str, mut args: Value, deadline: Instant) -> Result<Value> {
         check_cancelled()?;
+        let previous_deadline =
+            REQUEST_DEADLINE.with(|current| current.replace(Some(bound_deadline(deadline))));
+        let _deadline = DeadlineGuard(previous_deadline);
         if tool == "index" {
             return self.engine.index(&args, deadline);
         }
@@ -440,7 +481,7 @@ impl QueryService {
             }
         } else {
             if args.get("snapshot_id").is_none() {
-                self.engine.scan(false)?;
+                self.engine.scan_with_deadline(false, deadline)?;
             }
             let (stored, fresh) = self.engine.bind(&args, deadline)?;
             if tool == "context_pack" && args.get("tokenizer").is_none() {
@@ -1352,7 +1393,10 @@ fn relation_matches(relation: &Relation, args: &Value) -> bool {
             Some(value) => value,
             None => return false,
         },
-        None => (relation.certainty == Certainty::Definite, relation.freshness.as_str()),
+        None => (
+            relation.certainty == Certainty::Definite,
+            relation.freshness.as_str(),
+        ),
     };
     let certainty = if definite { "definite" } else { "candidate" };
     !args["certainty"]
@@ -3175,7 +3219,7 @@ mod tests {
         assert_eq!(search["properties"]["match"]["default"], "fuzzy");
         let context = tool_schema("context_pack");
         assert_eq!(context["anyOf"][1]["required"], json!(["budget"]));
-        assert_eq!(context["properties"]["budget"]["minimum"], 1);
+        assert_eq!(context["properties"]["budget"]["minimum"], MIN_BUDGET);
         assert_eq!(context["properties"]["budget"]["maximum"], 10_000_000);
         let calls = tool_schema("call_graph");
         assert_eq!(calls["properties"]["direction"]["default"], "callers");

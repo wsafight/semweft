@@ -68,6 +68,11 @@ pub fn run_storage(
         edited_file: path,
         revisions,
     } = input;
+    let source_bytes = manifest
+        .files
+        .values()
+        .map(|f| f.content.len())
+        .sum::<usize>();
     ensure!(
         manifest.files.contains_key(&path),
         "invalid_argument: edited file is not captured"
@@ -138,7 +143,7 @@ pub fn run_storage(
         }
     }
     Ok(
-        json!({"schema_version":"0.1","benchmark":"storage","corpus_id":corpus,"workspace":workspace,"files":manifest.files.len(),"source_bytes":manifest.files.values().map(|f|f.content.len()).sum::<usize>(),"edited_file":path,"capture_ms":capture_ms,"revisions":revisions,"scope":"L1 real inputs; in-memory comment edits; temporary index; warm OS cache recovery in fresh child; no builds or L3; RSS is process peak where supported", "codecs":store.codec_benchmark()?, "samples":samples}),
+        json!({"schema_version":"0.1","benchmark":"storage","corpus_id":corpus,"workspace":workspace,"files":manifest.files.len(),"source_bytes":source_bytes,"final_source_bytes":manifest.files.values().map(|f|f.content.len()).sum::<usize>(),"edited_file":path,"capture_ms":capture_ms,"revisions":revisions,"scope":"L1 real inputs; in-memory comment edits; temporary index; warm OS cache recovery in fresh child; no builds or L3; RSS is process peak where supported", "codecs":store.codec_benchmark()?, "samples":samples}),
     )
 }
 
@@ -170,10 +175,18 @@ mod tests {
 
     #[test]
     fn run_storage_samples_the_first_last_and_decade_revisions() {
+        let input = input(12);
+        let source_bytes = input
+            .manifest
+            .files
+            .values()
+            .map(|file| file.content.len())
+            .sum::<usize>();
+        let corpus = corpus_id(&input).unwrap();
         let mut analyzed = vec![];
         let recovered = std::cell::Cell::new(0);
         let result = run_storage(
-            input(12),
+            input,
             |manifest| {
                 analyzed.push(manifest.clone());
                 Ok(SyntaxFacts::default())
@@ -199,10 +212,19 @@ mod tests {
         assert_eq!(recovered.get(), 3);
         assert_eq!(result["schema_version"], "0.1");
         assert_eq!(result["benchmark"], "storage");
-        assert_eq!(result["corpus_id"], corpus_id(&input(12)).unwrap());
+        assert_eq!(result["corpus_id"], corpus);
         assert_eq!(result["revisions"], 12);
         assert_eq!(result["files"], 1);
-        assert!(result["source_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(result["source_bytes"], source_bytes);
+        assert_eq!(
+            result["final_source_bytes"],
+            analyzed[11]
+                .files
+                .values()
+                .map(|file| file.content.len())
+                .sum::<usize>()
+        );
+        assert!(result["final_source_bytes"].as_u64().unwrap() > source_bytes as u64);
         let samples = result["samples"].as_array().unwrap();
         assert_eq!(samples.len(), 3);
         for (sample, revision) in samples.iter().zip([1, 10, 12]) {

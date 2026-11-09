@@ -8,15 +8,18 @@ use anyhow::{Context, Result, bail};
 use interprocess::local_socket::GenericFilePath;
 #[cfg(windows)]
 use interprocess::local_socket::GenericNamespaced;
-use interprocess::local_socket::{
-    ListenerNonblockingMode, ListenerOptions, Name, Stream, prelude::*,
+use interprocess::{
+    ConnectWaitMode,
+    local_socket::{
+        ConnectOptions, ListenerNonblockingMode, ListenerOptions, Name, Stream, prelude::*,
+    },
 };
 use notify::{RecursiveMode, Watcher};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -26,6 +29,167 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+const MAX_REQUEST_LINE: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_LINE: usize = 128 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_GRACE: Duration = Duration::from_secs(2);
+const IO_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
+    if is_cancelled(cancelled) {
+        bail!("cancelled: client cancelled this request");
+    }
+    Ok(())
+}
+
+fn cancellation_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "operation cancelled")
+}
+
+fn finish_io<T>(result: io::Result<T>, restore: io::Result<()>) -> io::Result<T> {
+    match (result, restore) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
+// interprocess supports socket timeouts on Unix, but its synchronous Windows
+// named-pipe implementation returns Unsupported. Polling nonblocking I/O keeps
+// the same bounded behavior on both without introducing an async runtime here.
+fn read_line_bounded(
+    stream: &mut Stream,
+    maximum: usize,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> io::Result<Option<Vec<u8>>> {
+    stream.set_nonblocking(true)?;
+    let result = (|| {
+        let mut line = Vec::with_capacity(maximum.min(8192));
+        let mut chunk = [0; 8192];
+        loop {
+            if is_cancelled(cancelled) {
+                return Err(cancellation_io_error());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "line read timed out",
+                ));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) if line.is_empty() => return Ok(None),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed in the middle of a line",
+                    ));
+                }
+                Ok(count) => {
+                    if let Some(end) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+                        if line.len().saturating_add(end) > maximum {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "line exceeds configured limit",
+                            ));
+                        }
+                        if end + 1 != count {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "multiple messages on a single-use connection",
+                            ));
+                        }
+                        line.extend_from_slice(&chunk[..end]);
+                        return Ok(Some(line));
+                    }
+                    if line.len().saturating_add(count) > maximum {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "line exceeds configured limit",
+                        ));
+                    }
+                    line.extend_from_slice(&chunk[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(
+                        IO_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    finish_io(result, stream.set_nonblocking(false))
+}
+
+fn write_all_bounded(
+    stream: &mut Stream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let result = (|| {
+        while !bytes.is_empty() {
+            if is_cancelled(cancelled) {
+                return Err(cancellation_io_error());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "line write timed out",
+                ));
+            }
+            match stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(
+                        IO_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })();
+    finish_io(result, stream.set_nonblocking(false))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamHealth {
+    Healthy,
+    Closed,
+}
+
+fn stream_health(stream: &mut Stream) -> Result<StreamHealth> {
+    stream
+        .set_nonblocking(true)
+        .context("daemon_unavailable: cannot configure daemon health check")?;
+    let mut byte = [0];
+    let status = stream.read(&mut byte);
+    let restore = stream.set_nonblocking(false);
+    if let Err(error) = restore {
+        bail!("daemon_unavailable: cannot restore daemon connection: {error}");
+    }
+    match status {
+        Ok(0) => Ok(StreamHealth::Closed),
+        Ok(1) => bail!("daemon_incompatible: unexpected data on daemon lease connection"),
+        Ok(_) => unreachable!("one-byte health probe returned more than one byte"),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(StreamHealth::Healthy),
+        Err(error) => bail!("daemon_unavailable: daemon health check failed: {error}"),
+    }
+}
 
 fn file_signature(
     resolved: &Resolved,
@@ -133,17 +297,27 @@ fn external_roots(engine: &Engine) -> Vec<PathBuf> {
 
 pub use semweft_protocol::DaemonRequest as Request;
 
+fn cache_identity(resolved: &Resolved) -> String {
+    semweft_core::digest(resolved.cache.to_string_lossy().into_owned())[..16].into()
+}
+
+#[cfg(windows)]
+pub(crate) fn endpoint_name(resolved: &Resolved) -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format!(
+        "semweft-{}-{}-{}",
+        semweft_core::digest(user),
+        resolved.workspace_id,
+        cache_identity(resolved)
+    )
+}
+
 fn name(resolved: &Resolved) -> Result<Name<'static>> {
     #[cfg(windows)]
     {
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        Ok(format!(
-            "semweft-{}-{}",
-            semweft_core::digest(user),
-            resolved.workspace_id
-        )
-        .to_ns_name::<GenericNamespaced>()?
-        .into_owned())
+        Ok(endpoint_name(resolved)
+            .to_ns_name::<GenericNamespaced>()?
+            .into_owned())
     }
     #[cfg(not(windows))]
     {
@@ -158,44 +332,93 @@ pub(crate) fn endpoint(resolved: &Resolved) -> PathBuf {
         return path;
     }
     let user = std::env::var("USER").unwrap_or_default();
+    let workspace = resolved
+        .workspace_id
+        .get(..35)
+        .unwrap_or(&resolved.workspace_id);
+    // An explicit cache override is a separate daemon instance. Without this
+    // discriminator, isolated caches for one workspace all connect to whichever
+    // fallback socket happened to be created first.
     PathBuf::from("/tmp")
         .join(format!("semweft-{}", &semweft_core::digest(user)[..16]))
-        .join(format!("{}.sock", &resolved.workspace_id[..35]))
+        .join(format!("{workspace}-{}.sock", cache_identity(resolved)))
 }
 fn connect(resolved: &Resolved) -> Result<Stream> {
-    Stream::connect(name(resolved)?).context("daemon_unavailable: cannot connect to shared daemon")
+    ConnectOptions::new()
+        .name(name(resolved)?)
+        .wait_mode(ConnectWaitMode::Timeout(CONNECT_TIMEOUT))
+        .connect_sync()
+        .context("daemon_unavailable: cannot connect to shared daemon")
 }
+
+fn request_budget(args: &Value) -> Duration {
+    Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60000))
+}
+
 fn write_request(
     stream: &mut Stream,
     resolved: &Resolved,
     method: &str,
     args: Value,
-) -> Result<()> {
+    request_id: Option<String>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Duration> {
+    check_cancelled(cancelled)?;
+    let response_timeout = request_budget(&args) + RESPONSE_GRACE;
     let request = Request {
         protocol: semweft_protocol::DAEMON_PROTOCOL.into(),
         workspace_id: resolved.workspace_id.clone(),
         config_hash: resolved.analysis_hash(),
         method: method.into(),
         args,
-        request_id: None,
+        request_id,
     };
-    serde_json::to_writer(&mut *stream, &request)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    Ok(())
-}
-fn read_response(stream: Stream) -> Result<(Stream, Value)> {
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    stream
-        .read_line(&mut line)
-        .context("daemon_unavailable: daemon disconnected")?;
-    if line.is_empty() {
-        bail!("daemon_unavailable: daemon closed connection");
+    let mut line = serde_json::to_vec(&request)?;
+    if line.len() > MAX_REQUEST_LINE {
+        bail!("invalid_argument: daemon request exceeds {MAX_REQUEST_LINE} bytes");
     }
+    line.push(b'\n');
+    write_all_bounded(stream, &line, Instant::now() + WRITE_TIMEOUT, cancelled).map_err(
+        |error| match error.kind() {
+            io::ErrorKind::Interrupted => {
+                anyhow::anyhow!("cancelled: client cancelled this request")
+            }
+            _ => anyhow::anyhow!("daemon_unavailable: cannot send daemon request: {error}"),
+        },
+    )?;
+    stream.flush()?;
+    Ok(response_timeout)
+}
+
+fn response_io_error(error: io::Error) -> anyhow::Error {
+    match error.kind() {
+        io::ErrorKind::Interrupted => anyhow::anyhow!("cancelled: client cancelled this request"),
+        io::ErrorKind::InvalidData => {
+            anyhow::anyhow!("daemon_incompatible: invalid or oversized daemon response: {error}")
+        }
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            anyhow::anyhow!("daemon_unavailable: daemon response timed out")
+        }
+        _ => anyhow::anyhow!("daemon_unavailable: daemon disconnected: {error}"),
+    }
+}
+
+fn read_response(
+    mut stream: Stream,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(Stream, Value)> {
+    let line = read_line_bounded(
+        &mut stream,
+        MAX_RESPONSE_LINE,
+        Instant::now() + timeout,
+        cancelled,
+    )
+    .map_err(response_io_error)?
+    .context("daemon_unavailable: daemon closed connection")?;
     let value =
-        serde_json::from_str(&line).context("daemon_incompatible: invalid daemon response")?;
-    Ok((stream.into_inner(), value))
+        serde_json::from_slice(&line).context("daemon_incompatible: invalid daemon response")?;
+    Ok((stream, value))
 }
 
 pub fn ensure(resolved: &Resolved) -> Result<()> {
@@ -271,59 +494,80 @@ pub fn ensure(resolved: &Resolved) -> Result<()> {
 pub fn call(resolved: &Resolved, method: &str, args: Value) -> Result<Value> {
     ensure(resolved)?;
     let mut stream = connect(resolved)?;
-    write_request(&mut stream, resolved, method, args)?;
-    Ok(read_response(stream)?.1)
+    let timeout = write_request(&mut stream, resolved, method, args, None, None)?;
+    Ok(read_response(stream, timeout, None)?.1)
 }
-pub fn call_with_id(
+pub fn call_with_id_cancellable(
     resolved: &Resolved,
     lease: &Mutex<Lease>,
     method: &str,
     args: Value,
     id: &str,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value> {
+    check_cancelled(cancelled)?;
     let mut stream = {
         let mut lease = lease.lock().unwrap();
-        lease.reconnect(resolved)?;
+        lease.reconnect_cancellable(resolved, cancelled)?;
         // Do not start another daemon here: this request must use the instance
         // on which this MCP session has just registered its watch lease.
         connect(resolved)?
     };
-    let request = Request {
-        protocol: semweft_protocol::DAEMON_PROTOCOL.into(),
-        workspace_id: resolved.workspace_id.clone(),
-        config_hash: resolved.analysis_hash(),
-        method: method.into(),
+    let timeout = write_request(
+        &mut stream,
+        resolved,
+        method,
         args,
-        request_id: Some(id.into()),
-    };
-    serde_json::to_writer(&mut stream, &request)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    Ok(read_response(stream)?.1)
+        Some(id.into()),
+        cancelled,
+    )?;
+    // Dropping this stream on cancellation closes the request connection. The
+    // daemon's separate __cancel request stops the registered computation.
+    Ok(read_response(stream, timeout, cancelled)?.1)
 }
 pub struct Lease {
-    stream: Stream,
+    stream: Option<Stream>,
 }
 impl Lease {
-    pub fn reconnect(&mut self, resolved: &Resolved) -> Result<()> {
-        self.stream.set_nonblocking(true)?;
-        let status = self.stream.read(&mut [0]);
-        self.stream.set_nonblocking(false)?;
-        if !matches!(status, Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock) {
-            *self = lease(resolved)?;
+    pub fn reconnect_cancellable(
+        &mut self,
+        resolved: &Resolved,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
+        check_cancelled(cancelled)?;
+        if let Some(stream) = self.stream.as_mut() {
+            match stream_health(stream) {
+                Ok(StreamHealth::Healthy) => return Ok(()),
+                Ok(StreamHealth::Closed) => {
+                    self.stream = None;
+                }
+                Err(error) => {
+                    self.stream = None;
+                    return Err(error);
+                }
+            }
         }
+        // EOF is the only health result which transparently establishes a new
+        // lease. Protocol errors are reported instead of being hidden by retry.
+        *self = lease_cancellable(resolved, cancelled)?;
         Ok(())
     }
 }
 pub fn lease(resolved: &Resolved) -> Result<Lease> {
+    lease_cancellable(resolved, None)
+}
+fn lease_cancellable(resolved: &Resolved, cancelled: Option<&AtomicBool>) -> Result<Lease> {
     ensure(resolved)?;
+    check_cancelled(cancelled)?;
     let mut stream = connect(resolved)?;
-    write_request(&mut stream, resolved, "__lease", json!({}))?;
-    let (stream, value) = read_response(stream)?;
+    let timeout = write_request(&mut stream, resolved, "__lease", json!({}), None, cancelled)?;
+    let (stream, value) = read_response(stream, timeout, cancelled)?;
     if value.get("error").is_some() {
         bail!("daemon_unavailable: lease rejected: {value}");
     }
-    Ok(Lease { stream })
+    Ok(Lease {
+        stream: Some(stream),
+    })
 }
 pub fn stop(resolved: &Resolved) -> Result<Value> {
     if connect(resolved).is_err() {
@@ -343,6 +587,37 @@ impl Drop for Active {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn try_acquire(active: &Arc<AtomicUsize>, maximum: usize) -> Option<Active> {
+    active
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            (count < maximum).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| Active(active.clone()))
+}
+
+fn response_line(value: &Value, maximum: usize) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() > maximum {
+        line = serde_json::to_vec(&query::error_value(&anyhow::anyhow!(
+            "invalid_argument: daemon response exceeds {maximum} bytes; request a smaller page"
+        )))?;
+    }
+    if line.len() > maximum {
+        bail!("internal_error: daemon error response exceeds {maximum} bytes");
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn write_response(stream: &mut Stream, value: &Value) -> Result<()> {
+    let line = response_line(value, MAX_RESPONSE_LINE)?;
+    write_all_bounded(stream, &line, Instant::now() + WRITE_TIMEOUT, None)
+        .context("daemon_unavailable: cannot write daemon response")?;
+    stream.flush()?;
+    Ok(())
 }
 fn start_watcher(
     resolved: &Resolved,
@@ -452,9 +727,13 @@ pub fn serve(resolved: Resolved) -> Result<()> {
     loop {
         match listener.accept() {
             Ok(stream) => {
-                active.fetch_add(1, Ordering::SeqCst);
                 idle_since = Instant::now();
-                let guard = Active(active.clone());
+                let Some(guard) = try_acquire(&active, MAX_CONNECTIONS) else {
+                    // Do not create an unbounded thread (or let an idle client
+                    // occupy a slot) beyond the fixed connection budget.
+                    drop(stream);
+                    continue;
+                };
                 let service = service.clone();
                 let leases = leases.clone();
                 let stopping = stopping.clone();
@@ -543,7 +822,7 @@ pub fn serve(resolved: Resolved) -> Result<()> {
     Ok(())
 }
 fn handle(
-    stream: Stream,
+    mut stream: Stream,
     resolved: &Resolved,
     service: Arc<QueryService>,
     leases: Arc<AtomicUsize>,
@@ -551,16 +830,37 @@ fn handle(
 ) -> Result<()> {
     // macOS accepted descriptors may inherit the listener's O_NONBLOCK flag.
     stream.set_nonblocking(false)?;
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    stream.read_line(&mut line)?;
-    if line.is_empty() {
-        return Ok(());
-    }
-    let request: Request =
-        serde_json::from_str(&line).context("daemon_incompatible: invalid request")?;
-    let deadline =
-        Instant::now() + Duration::from_millis(request.args["timeout_ms"].as_u64().unwrap_or(5000));
+    let line = match read_line_bounded(
+        &mut stream,
+        MAX_REQUEST_LINE,
+        Instant::now() + HANDSHAKE_TIMEOUT,
+        None,
+    ) {
+        Ok(None) => return Ok(()),
+        Ok(Some(line)) => line,
+        Err(error) => {
+            let error = match error.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    anyhow::anyhow!("timeout: daemon request handshake timed out")
+                }
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => anyhow::anyhow!(
+                    "daemon_incompatible: invalid or oversized daemon request: {error}"
+                ),
+                _ => anyhow::anyhow!("daemon_unavailable: cannot read daemon request: {error}"),
+            };
+            write_response(&mut stream, &query::error_value(&error))?;
+            return Ok(());
+        }
+    };
+    let request: Request = match serde_json::from_slice(&line) {
+        Ok(request) => request,
+        Err(error) => {
+            let error = anyhow::Error::new(error).context("daemon_incompatible: invalid request");
+            write_response(&mut stream, &query::error_value(&error))?;
+            return Ok(());
+        }
+    };
+    let deadline = Instant::now() + request_budget(&request.args);
     let result = (|| -> Result<Value> {
         if request.protocol != semweft_protocol::DAEMON_PROTOCOL
             || request.workspace_id != resolved.workspace_id
@@ -626,12 +926,251 @@ fn handle(
     } else {
         None
     };
-    serde_json::to_writer(stream.get_mut(), &value)?;
-    stream.get_mut().write_all(b"\n")?;
-    stream.get_mut().flush()?;
+    write_response(&mut stream, &value)?;
     if request.method == "__lease" && value.get("error").is_none() {
-        line.clear();
-        let _ = stream.read_line(&mut line);
+        // A successful lease stays open only to observe its owner's lifetime;
+        // no second protocol message is valid on this connection.
+        let mut byte = [0];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) | Ok(1) => break,
+                Ok(_) => unreachable!("one-byte lease read returned more than one byte"),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn stream_pair() -> (Stream, std::os::unix::net::UnixStream) {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            interprocess::os::unix::uds_local_socket::Stream::from(stream).into(),
+            peer,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_byte_health_probe_reuses_idle_streams_and_rejects_protocol_data() {
+        let (mut stream, mut peer) = stream_pair();
+        assert_eq!(stream_health(&mut stream).unwrap(), StreamHealth::Healthy);
+        assert_eq!(stream_health(&mut stream).unwrap(), StreamHealth::Healthy);
+        peer.write_all(b"!").unwrap();
+        let error = stream_health(&mut stream).unwrap_err();
+        assert!(error.to_string().starts_with("daemon_incompatible:"));
+        drop(peer);
+        assert_eq!(stream_health(&mut stream).unwrap(), StreamHealth::Closed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_line_reader_handles_empty_oversized_and_complete_lines() {
+        let (mut stream, peer) = stream_pair();
+        drop(peer);
+        assert!(
+            read_line_bounded(
+                &mut stream,
+                8,
+                Instant::now() + Duration::from_secs(1),
+                None,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let (mut stream, mut peer) = stream_pair();
+        peer.write_all(b"123456789").unwrap();
+        let error = read_line_bounded(
+            &mut stream,
+            8,
+            Instant::now() + Duration::from_secs(1),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let (mut stream, mut peer) = stream_pair();
+        peer.write_all(b"{}\n").unwrap();
+        assert_eq!(
+            read_line_bounded(
+                &mut stream,
+                8,
+                Instant::now() + Duration::from_secs(1),
+                None,
+            )
+            .unwrap(),
+            Some(b"{}".to_vec())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresponsive_daemon_response_has_a_bounded_deadline() {
+        let (stream, _peer) = stream_pair();
+        let started = Instant::now();
+        let error = read_response(stream, Duration::from_millis(30), None).unwrap_err();
+        assert!(error.to_string().starts_with("daemon_unavailable:"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_response_returns_and_closes_its_connection_promptly() {
+        let (stream, mut peer) = stream_pair();
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                cancelled.store(true, Ordering::SeqCst);
+            });
+            let error =
+                read_response(stream, Duration::from_secs(60), Some(&cancelled)).unwrap_err();
+            assert!(error.to_string().starts_with("cancelled:"));
+        });
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let mut byte = [0];
+        assert_eq!(
+            peer.read(&mut byte).unwrap(),
+            0,
+            "request socket was closed"
+        );
+    }
+
+    #[test]
+    fn response_limit_replaces_oversized_payload_with_classified_error() {
+        let value = json!({"payload":"x".repeat(1024)});
+        let line = response_line(&value, 256).unwrap();
+        assert!(line.len() <= 257);
+        let value: Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_argument");
+    }
+
+    #[test]
+    fn connection_budget_is_enforced_and_released_by_guards() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let first = try_acquire(&active, 2).unwrap();
+        let second = try_acquire(&active, 2).unwrap();
+        assert!(try_acquire(&active, 2).is_none());
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+        drop(first);
+        let third = try_acquire(&active, 2).unwrap();
+        assert!(try_acquire(&active, 2).is_none());
+        drop((second, third));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn long_socket_fallback_distinguishes_isolated_cache_instances() {
+        let resolved = |cache: &str| Resolved {
+            root: PathBuf::from("/workspace"),
+            config_path: None,
+            config: crate::config::Config::default(),
+            workspace_id: format!("ws_{}", "a".repeat(64)),
+            cache: PathBuf::from(format!("/tmp/{}/{cache}", "long-cache-root".repeat(8))),
+            index_dir: PathBuf::from("/index"),
+            config_dir: PathBuf::from("/config"),
+        };
+        let first = resolved("first");
+        let second = resolved("second");
+        assert!(first.cache.join("daemon.sock").as_os_str().len() >= 100);
+        let first_endpoint = endpoint(&first);
+        let second_endpoint = endpoint(&second);
+        assert_ne!(first_endpoint, second_endpoint);
+        assert_eq!(first_endpoint, endpoint(&first));
+        assert!(first_endpoint.as_os_str().len() < 100);
+        assert!(second_endpoint.as_os_str().len() < 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_lease_reconnect_calls_do_not_bootstrap_or_lease_again() {
+        use std::io::{BufRead, BufReader};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("workspace");
+        let cache = temporary.path().join("cache");
+        let index_dir = temporary.path().join("index");
+        let config_dir = temporary.path().join("config");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let resolved = Resolved {
+            root,
+            config_path: None,
+            config: crate::config::Config::default(),
+            workspace_id: "lease-reuse-test".into(),
+            cache,
+            index_dir,
+            config_dir,
+        };
+        let listener = ListenerOptions::new()
+            .name(name(&resolved).unwrap())
+            .nonblocking(ListenerNonblockingMode::Accept)
+            .create_sync()
+            .unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let server_stopping = stopping.clone();
+        let server = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !server_stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok(stream) => {
+                        server_accepts.fetch_add(1, Ordering::SeqCst);
+                        workers.push(thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            let mut stream = BufReader::new(stream);
+                            let mut request = String::new();
+                            if stream.read_line(&mut request).unwrap() == 0 {
+                                return;
+                            }
+                            stream
+                                .get_mut()
+                                .write_all(b"{\"schema_version\":\"0.1\",\"connected\":true}\n")
+                                .unwrap();
+                            let mut byte = [0];
+                            while matches!(stream.get_mut().read(&mut byte), Ok(1)) {}
+                        }));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("test listener failed: {error}"),
+                }
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        let mut lease = lease(&resolved).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accepts.load(Ordering::SeqCst) != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "initial ensure/lease not observed"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..4 {
+            lease.reconnect_cancellable(&resolved, None).unwrap();
+        }
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "healthy reconnect must reuse the original bootstrap and lease"
+        );
+        drop(lease);
+        stopping.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
 }

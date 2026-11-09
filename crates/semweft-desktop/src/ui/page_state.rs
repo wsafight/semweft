@@ -9,6 +9,7 @@ pub(super) struct PageState<T> {
     pub generation: u64,
     pub cancellation: Cancellation,
     seen: BTreeSet<String>,
+    pending_cursor: Option<(u64, String)>,
 }
 
 impl<T> PageState<T> {
@@ -21,22 +22,44 @@ impl<T> PageState<T> {
 
     pub fn begin(&mut self) -> u64 {
         self.seen.clear();
+        self.pending_cursor = None;
         self.start()
     }
 
     pub fn start(&mut self) -> u64 {
         self.invalidate();
+        if self
+            .pending_cursor
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation != self.generation)
+        {
+            self.pending_cursor = None;
+        }
         self.busy = true;
         self.error.clear();
         self.generation
     }
 
-    pub fn finish(&mut self, generation: u64) -> bool {
+    fn finish_request(&mut self, generation: u64, succeeded: bool) -> bool {
         if self.generation != generation || !self.busy {
             return false;
         }
         self.busy = false;
+        if let Some((cursor_generation, cursor)) = self.pending_cursor.take()
+            && succeeded
+            && cursor_generation == generation
+        {
+            self.seen.insert(cursor);
+        }
         true
+    }
+
+    pub fn finish(&mut self, generation: u64) -> bool {
+        self.finish_request(generation, true)
+    }
+
+    pub fn fail(&mut self, generation: u64) -> bool {
+        self.finish_request(generation, false)
     }
 
     pub fn cancel(&mut self, message: &str) {
@@ -49,10 +72,11 @@ impl<T> PageState<T> {
             return None;
         }
         let cursor = cursor?;
-        if !self.seen.insert(cursor.clone()) {
+        if self.seen.contains(&cursor) {
             self.error = message.into();
             return None;
         }
+        self.pending_cursor = Some((self.generation + 1, cursor.clone()));
         Some(cursor)
     }
 }
@@ -63,6 +87,7 @@ impl<T: Default> PageState<T> {
         self.result = T::default();
         self.error.clear();
         self.seen.clear();
+        self.pending_cursor = None;
     }
 }
 
@@ -117,6 +142,39 @@ mod tests {
         assert!(state.finish(generation));
         assert_eq!(state.next_cursor(cursor.clone(), "repeated"), cursor);
         assert_eq!(state.next_cursor(None, "repeated"), None);
+    }
+
+    #[test]
+    fn failed_page_can_retry_its_cursor_without_forgetting_successful_pages() {
+        let mut state = PageState::<Vec<String>>::default();
+        let initial = state.begin();
+        assert!(state.finish(initial));
+
+        let second = Some("second".into());
+        assert_eq!(state.next_cursor(second.clone(), "repeated"), second);
+        let generation = state.start();
+        assert!(state.finish(generation));
+
+        let third = Some("third".into());
+        assert_eq!(state.next_cursor(third.clone(), "repeated"), third);
+        let generation = state.start();
+        assert!(state.fail(generation));
+        assert!(!state.busy);
+        assert_eq!(
+            state.next_cursor(second.clone(), "repeated"),
+            None,
+            "A failed page must not clear cursors from successful pages"
+        );
+        assert_eq!(
+            state.next_cursor(third.clone(), "repeated"),
+            third,
+            "The failed page cursor should be retryable"
+        );
+
+        let generation = state.start();
+        assert!(state.finish(generation));
+        assert_eq!(state.next_cursor(third.clone(), "repeated"), None);
+        assert_eq!(state.error, "repeated");
     }
 
     #[test]

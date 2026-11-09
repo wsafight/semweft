@@ -58,6 +58,17 @@ fn percentile(values: &[f64], quantile: f64) -> f64 {
     sorted[((sorted.len() as f64 * quantile).ceil() as usize).saturating_sub(1)]
 }
 
+fn child_samples(report: &Value) -> Result<&[Value]> {
+    let samples = report["samples"]
+        .as_array()
+        .context("index_store_error: child lacks samples")?;
+    ensure!(
+        !samples.is_empty(),
+        "index_store_error: child has no samples"
+    );
+    Ok(samples)
+}
+
 /// Each trial is provided by the host in a fresh process, with the same frozen
 /// manifest and deterministic comment edits. No repository inputs are recaptured.
 pub fn run_suite(
@@ -76,6 +87,13 @@ pub fn run_suite(
             baseline["corpus_id"] == corpus,
             "invalid_argument: baseline uses a different frozen input or edit sequence"
         );
+        let samples = baseline["samples"]
+            .as_array()
+            .context("invalid_argument: baseline lacks samples")?;
+        ensure!(
+            !samples.is_empty(),
+            "invalid_argument: baseline has no samples"
+        );
     }
     let mut reports = Vec::new();
     for _ in 0..runs {
@@ -84,6 +102,7 @@ pub fn run_suite(
             report["corpus_id"] == corpus,
             "index_store_error: benchmark child input mismatch"
         );
+        let samples = child_samples(&report)?;
         if let Some(first) = reports.first().or(baseline) {
             let first: &Value = first;
             let expected: Vec<_> = first["samples"]
@@ -92,9 +111,7 @@ pub fn run_suite(
                 .iter()
                 .map(|s| (&s["retained_views"], &s["query_checksum"]))
                 .collect();
-            let actual: Vec<_> = report["samples"]
-                .as_array()
-                .context("index_store_error: child lacks samples")?
+            let actual: Vec<_> = samples
                 .iter()
                 .map(|s| (&s["retained_views"], &s["query_checksum"]))
                 .collect();
@@ -117,8 +134,11 @@ pub fn run_suite(
         "object_bytes_written",
         "catalog_bytes_written",
     ];
+    let first = reports
+        .first()
+        .context("internal_error: benchmark suite has no reports")?;
     let mut summary = serde_json::Map::new();
-    for (index, sample) in reports[0]["samples"].as_array().unwrap().iter().enumerate() {
+    for (index, sample) in child_samples(first)?.iter().enumerate() {
         let mut stats = serde_json::Map::new();
         for metric in metrics {
             let pointer = format!("/{}", metric.replace('.', "/"));
@@ -136,7 +156,7 @@ pub fn run_suite(
         }
         summary.insert(sample["retained_views"].to_string(), Value::Object(stats));
     }
-    let mut result = reports[0].clone();
+    let mut result = first.clone();
     result["summary"] = Value::Object(summary);
     result["runs"] = json!(reports);
     if let Some(baseline) = baseline {
@@ -385,6 +405,47 @@ mod tests {
             format!("{error:#}").contains("benchmark child input mismatch"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn run_suite_rejects_missing_non_array_or_empty_first_samples() {
+        let input = input(2);
+        let corpus = corpus();
+        for report in [
+            json!({"corpus_id": &corpus}),
+            json!({"corpus_id": &corpus, "samples": {}}),
+            json!({"corpus_id": &corpus, "samples": []}),
+        ] {
+            let error = run_suite(&input, 1, || Ok(report.clone()), None).unwrap_err();
+            assert!(
+                format!("{error:#}").starts_with("index_store_error:"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_suite_rejects_invalid_samples_in_later_reports() {
+        let input = input(2);
+        let corpus = corpus();
+        for invalid in [
+            json!({"corpus_id": &corpus}),
+            json!({"corpus_id": &corpus, "samples": {}}),
+            json!({"corpus_id": &corpus, "samples": []}),
+        ] {
+            let mut reports = [report(&corpus, vec![sample(1, 1.0, 7)]), invalid].into_iter();
+            let error = run_suite(
+                &input,
+                2,
+                || Ok(reports.next().expect("one report per trial")),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").starts_with("index_store_error:"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

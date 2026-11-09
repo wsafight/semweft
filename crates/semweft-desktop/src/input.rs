@@ -45,6 +45,39 @@ pub struct TextInput {
     scroll_offset: Pixels,
 }
 
+fn extend_selection(
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    offset: usize,
+) {
+    if *selection_reversed {
+        selected_range.start = offset
+    } else {
+        selected_range.end = offset
+    };
+    if selected_range.end < selected_range.start {
+        *selection_reversed = !*selection_reversed;
+        *selected_range = selected_range.end..selected_range.start;
+    }
+}
+
+fn set_forward_selection(
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    range: Range<usize>,
+) {
+    *selected_range = range;
+    *selection_reversed = false;
+}
+
+fn selection_cursor(selected_range: &Range<usize>, selection_reversed: bool) -> usize {
+    if selection_reversed {
+        selected_range.start
+    } else {
+        selected_range.end
+    }
+}
+
 impl TextInput {
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
@@ -161,11 +194,7 @@ impl TextInput {
     }
 
     fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
-        }
+        selection_cursor(&self.selected_range, self.selection_reversed)
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -187,15 +216,11 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        if self.selection_reversed {
-            self.selected_range.start = offset
-        } else {
-            self.selected_range.end = offset
-        };
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
+        extend_selection(
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            offset,
+        );
         cx.notify()
     }
 
@@ -308,8 +333,12 @@ impl EntityInputHandler for TextInput {
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.selection_reversed = false;
+        let cursor = range.start + new_text.len();
+        set_forward_selection(
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            cursor..cursor,
+        );
         self.marked_range.take();
         cx.notify();
     }
@@ -336,7 +365,7 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
-        self.selected_range = new_selected_range_utf16
+        let selected_range = new_selected_range_utf16
             .as_ref()
             .map(|selection| {
                 let offset = |value| {
@@ -355,6 +384,12 @@ impl EntityInputHandler for TextInput {
                 range.start + offset(selection.start)..range.start + offset(selection.end)
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        // GPUI's IME range has no direction flag, so it always starts a forward selection.
+        set_forward_selection(
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            selected_range,
+        );
 
         cx.notify();
     }
@@ -682,4 +717,40 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-x", Cut, Some("SemweftInput")),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("SemweftInput")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_resets_reversed_selection_so_shift_extends_from_the_new_end() {
+        let mut selected_range = 4..4;
+        let mut selection_reversed = false;
+        extend_selection(&mut selected_range, &mut selection_reversed, 2);
+        assert_eq!(selected_range, 2..4);
+        assert!(selection_reversed);
+
+        // Replace the reverse-selected "cd" in "abcdef" with two marked CJK characters.
+        let content = "ab中文ef";
+        let new_text = "中文";
+        set_forward_selection(
+            &mut selected_range,
+            &mut selection_reversed,
+            2..2 + new_text.len(),
+        );
+        assert_eq!(selected_range, 2..8);
+        assert!(!selection_reversed);
+
+        // SelectRight is the Shift+Right path: it extends from the active end, not the old anchor.
+        let cursor = selection_cursor(&selected_range, selection_reversed);
+        let next = content
+            .grapheme_indices(true)
+            .find_map(|(index, _)| (index > cursor).then_some(index))
+            .unwrap_or(content.len());
+        extend_selection(&mut selected_range, &mut selection_reversed, next);
+        assert_eq!(selected_range, 2..9);
+        assert!(!selection_reversed);
+        assert_eq!(&content[selected_range], "中文e");
+    }
 }

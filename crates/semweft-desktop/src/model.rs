@@ -371,7 +371,11 @@ pub struct Bookmark {
 impl Bookmark {
     /// Legacy bookmarks have no side; they belong to the head source.
     pub fn effective_side(&self) -> &str {
-        if self.side.is_empty() { "head" } else { &self.side }
+        if self.side.is_empty() {
+            "head"
+        } else {
+            &self.side
+        }
     }
 
     pub fn matches_location(&self, file: &str, line: usize, side: &str) -> bool {
@@ -480,12 +484,41 @@ impl Preview {
     }
 
     pub fn rows(&self) -> Vec<ImpactRow> {
+        // Match the diff engine's canonical identity: a changed Head symbol uses
+        // its paired Base ID, while unchanged symbols retain their stable ID.
+        let canonical = self
+            .impact
+            .changes
+            .iter()
+            .filter_map(|change| {
+                let base = change.base_symbol.as_ref()?;
+                let head = change.head_symbol.as_ref()?;
+                (!base.symbol_id.is_empty() && !head.symbol_id.is_empty())
+                    .then(|| (head.symbol_id.clone(), base.symbol_id.clone()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let identity = |side: &str, id: &str, name: &str| {
+            if id.is_empty() {
+                // Legacy preview payloads did not always include symbol IDs.
+                format!("name:{name}")
+            } else if side == "base" {
+                id.to_owned()
+            } else {
+                canonical.get(id).cloned().unwrap_or_else(|| id.to_owned())
+            }
+        };
         let mut groups: BTreeMap<String, Vec<Relation>> = BTreeMap::new();
         for r in &self.impact.relations {
-            // Group by symbol pair; retain every occurrence and each side's
-            // coordinates rather than transplanting coordinates across sides.
-            let key = serde_json::to_string(&(&r.from_name, &r.to_name, &r.location.file, &r.kind))
-                .unwrap();
+            // Group by canonical symbol pair; retain every occurrence and each
+            // side's coordinates without merging symbols that share display fields.
+            let side = if r.side == "base" { "base" } else { "head" };
+            let key = serde_json::to_string(&(
+                identity(side, &r.from, &r.from_name),
+                identity(side, &r.to, &r.to_name),
+                &r.location.file,
+                &r.kind,
+            ))
+            .unwrap();
             groups.entry(key).or_default().push(r.clone());
         }
         let mut rows: Vec<_> = groups
@@ -657,6 +690,41 @@ mod tests {
         assert_eq!(rows[0].on_side("base").unwrap().location.line, 4);
         assert_eq!(rows[0].preferred().location.line, 9);
         assert_eq!(rows[0].on_side("base").unwrap().certainty, "candidate");
+    }
+
+    #[test]
+    fn grouping_does_not_merge_distinct_symbols_with_identical_display_fields() {
+        let data: Preview = serde_json::from_value(serde_json::json!({"impact":{"relations":[
+            {"from":"caller-a", "to":"target", "from_name":"caller", "to_name":"target", "kind":"call", "side":"head", "location":{"file":"same.rs", "line":4}},
+            {"from":"caller-b", "to":"target", "from_name":"caller", "to_name":"target", "kind":"call", "side":"head", "location":{"file":"same.rs", "line":9}}
+        ]}}))
+        .unwrap();
+        let rows = data.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].preferred().from, "caller-a");
+        assert_eq!(rows[1].preferred().from, "caller-b");
+    }
+
+    #[test]
+    fn grouping_uses_change_pairs_to_merge_different_base_and_head_ids() {
+        let data: Preview = serde_json::from_value(serde_json::json!({"impact":{
+            "changes":[{
+                "kind":"modified",
+                "base_symbol":{"symbol_id":"base-caller"},
+                "head_symbol":{"symbol_id":"head-caller"}
+            }],
+            "relations":[
+                {"from":"base-caller", "to":"target", "from_name":"caller", "to_name":"target", "kind":"call", "side":"base", "location":{"file":"same.rs", "line":4}},
+                {"from":"head-caller", "to":"target", "from_name":"caller", "to_name":"target", "kind":"call", "side":"head", "location":{"file":"same.rs", "line":9}}
+            ]
+        }}))
+        .unwrap();
+        let rows = data.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].on_side("base").unwrap().from, "base-caller");
+        assert_eq!(rows[0].on_side("head").unwrap().from, "head-caller");
+        assert_eq!(rows[0].on_side("base").unwrap().location.line, 4);
+        assert_eq!(rows[0].preferred().location.line, 9);
     }
 
     #[test]

@@ -8,11 +8,7 @@ pub fn bootstrap(resolved: &Resolved) -> Result<Value> {
     #[cfg(not(windows))]
     let endpoint = daemon::endpoint(resolved).to_string_lossy().into_owned();
     #[cfg(windows)]
-    let endpoint = format!(
-        "semweft-{}-{}",
-        semweft_core::digest(std::env::var("USERNAME").unwrap_or_default()),
-        resolved.workspace_id
-    );
+    let endpoint = daemon::endpoint_name(resolved);
     Ok(serde_json::to_value(DesktopEndpoint {
         protocol: DAEMON_PROTOCOL.into(),
         workspace: resolved.root.clone(),

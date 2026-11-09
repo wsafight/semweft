@@ -338,7 +338,7 @@ MCP 的 diff 为 { base, head }，两侧都必填。每侧选择器只能取一�
 
 历史语义视图可按相同源码重用。`snapshots[side].commit` 是请求的提交上下文，`analysis_commit` 是原分析视图的提交，二者不应混淆。两者不同时，固定重查的 snapshot 选择器另带 `commit_context`，同时保留原 snapshot_id/semantic_epoch；服务器解析该提交并验证捕获文件与所选快照完全相同，不允许把任意提交标签贴到不同源码上。该字段仅用于 snapshot，不能和 revision/workspace 选择器混用。正常分页不重新读取 Git。
 
-CLI 使用以下统一语法，impact 的 diff 模式以及 verify、tests、review、contract check 共用，均须显式传 --diff：
+CLI 使用以下统一语法，impact 的 diff 模式以及 verify、tests、review create、contract-impact 共用。review create 的 --diff 默认为 WORKTREE；其他命令使用 diff 模式时应显式传 --diff：
 
 |参数|base|head|
 |---|---|---|
@@ -368,13 +368,13 @@ capabilities 描述当前安装版本及配置允许的能力，每条 L3 路径
 
 ### 1.6 审查提交与结果拉取（v0.3）
 
-Agent 通过 CLI `semweft review --diff <selector> --format json` 提交审查。CLI 将解析出的两侧选择器交给本地 daemon 的控制接口 create_review；daemon 捕获输入、生成影响报告及已请求规则的核验结果，并保存报告引用及内容哈希。未运行或不支持的规则须列出，不阻止提交，但不得记为已通过。创建成功返回 schema_version、review_id、state、base/head 的 snapshot_id 与 epochs、diff_hash、evidence_refs 和 review_uri；--open 额外打开桌面视图。创建失败返回结构化错误，不生成可批准的空记录。
+Agent 通过 CLI `semweft review create --diff <selector> --format json` 提交审查。CLI 将解析出的两侧选择器交给本地 daemon 的控制接口 create_review；daemon 捕获输入、生成影响报告及已请求规则的核验结果，并保存报告引用及内容哈希。未运行或不支持的规则须列出，不阻止提交，但不得记为已通过。创建成功返回 schema_version、review_id、state、base/head 的 snapshot_id 与 epochs、diff_hash、evidence_refs 和 review_uri；--open 额外打开桌面视图。创建失败返回结构化错误，不生成可批准的空记录。
 
 create_review 是本地 IPC 控制操作，限 CLI 和桌面端使用，不注册为 MCP 或只读 HTTP 查询工具。接口接收两侧选择器及规则列表，返回上述记录；保存人工决定走同一控制通道的 record_review_decision，接收 review_id、条目意见和审查者信息，由人的桌面操作触发。审查记录不授予修改代码的能力。
 
 get_review_result 必填 review_id，可选 expected_binding（两侧 snapshot_id、epochs 与 diff_hash）。成功响应含 schema_version、review_id、state、binding、reviewer、decisions、comments 和 updated_at，不套用事实查询的 evidence_summary 等字段；未匹配 expected_binding 返回 content_mismatch。state 为 pending_review、approved、rejected 或 superseded；没有记录为 review_not_found。超时使用 timeout_ms，不等待用户完成审查。
 
-提交时固定两侧分析视图及报告哈希，语义补齐不覆盖已提交证据。代码、构建或分析输入变化后，原批准不适用于新改动，旧请求标记 superseded；刷新到新的语义视图供重新审查时也创建新请求，不迁移旧批准。`semweft review --id <review_id> --open` 只打开既有记录，--id 与 --diff 互斥。桌面闭环见[桌面审查台](desktop.md)第 2 节。
+提交时固定两侧分析视图及报告哈希，语义补齐不覆盖已提交证据。代码、构建或分析输入变化后，原批准不适用于新改动，旧请求标记 superseded；刷新到新的语义视图供重新审查时也创建新请求，不迁移旧批准。`semweft review open <review_id>` 只打开既有记录。桌面闭环见[桌面审查台](desktop.md)第 2 节。
 
 ## 2. CLI
 
@@ -425,14 +425,15 @@ semweft search --visibility public --path crates/inventory   # 公开 API 清单
 semweft map --dependencies module --cycles            # 循环依赖检测
 
 # v0.3：审查台与架构规则
-semweft review --diff origin/main...HEAD --format json --open
-semweft review --id <review-id> --open
-semweft report --diff origin/main...HEAD --html impact.html  # 自包含静态报告
+semweft review create --diff origin/main...HEAD --format json --open
+semweft review open <review-id>
+semweft impact --diff origin/main...HEAD --all-pages --format json > impact.json
+semweft report --input impact.json --format html > impact.html  # 自包含静态报告
 semweft report --input review.json --format html > review.html # 自包含固定报告
-semweft arch check --baseline
+semweft arch-check --baseline .semweft/arch-baseline.json
 
 # v0.4：契约兼容性与已建模使用点
-semweft contract check idl/ --diff origin/main
+semweft contract-impact --diff origin/main
 
 # 后续能力，尚未作为正式接口承诺
 semweft metrics hotspots --since 90d
@@ -452,7 +453,7 @@ CLI 的查询 JSON 沿用 MCP 的结构化错误。初始化、信任与索引�
 |退出码|含义|适用场景|
 |---|---|---|
 |0|操作或查询成功|空结果属于成功；普通事实查询的 partial 或 fresh_requirement.satisfied=false 也可成功，状态仍在 JSON 披露|
-|1|已运行规则发现违规|v0.2 起 verify、后续 arch / contract check；任一规则 violations_found 时优先于证据不足|
+|1|已运行规则发现违规|verify、arch-check / contract-impact；任一规则 violations_found 时优先于证据不足|
 |2|输入、选择器或配置不合法，或目标需要重新选择|invalid_argument、symbol_not_found、ambiguous_symbol、file_not_found、content_mismatch、budget_too_small、snapshot_expired、cursor_expired、config_conflict；后续 review_not_found|
 |3|核验未发现违规，但证据不足|v0.2 起规则整体 insufficient_evidence；CI 可与发现违规分别处理|
 |4|需要用户确认仓库构建执行|trust_required；提示执行 trust，不等待非交互 stdin|

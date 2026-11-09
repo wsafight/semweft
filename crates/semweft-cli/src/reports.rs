@@ -36,7 +36,16 @@ fn list_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
     }
 }
 
-pub fn collect(resolved: &Resolved, tool: &str, mut result: Value) -> Result<Value> {
+pub fn collect(resolved: &Resolved, tool: &str, result: Value) -> Result<Value> {
+    collect_with(result, |cursor| {
+        daemon::call(resolved, tool, json!({"cursor":cursor}))
+    })
+}
+
+fn collect_with(
+    mut result: Value,
+    mut next_page: impl FnMut(&str) -> Result<Value>,
+) -> Result<Value> {
     let mut seen = BTreeSet::new();
     let mut returned = result["output"]["returned_items"].as_u64().unwrap_or(0);
     let mut returned_relations = result["output"]["returned_relations"].as_u64().unwrap_or(0);
@@ -47,9 +56,9 @@ pub fn collect(resolved: &Resolved, tool: &str, mut result: Value) -> Result<Val
         if !seen.insert(cursor.clone()) {
             bail!("internal_error: report pagination repeated a cursor");
         }
-        let mut page = daemon::call(resolved, tool, json!({"cursor":cursor}))?;
-        if page.get("error").is_some() {
-            return Ok(page);
+        let mut page = next_page(&cursor)?;
+        if let Some(error) = page.get("error") {
+            bail!("internal_error: report pagination failed: {error}");
         }
         for key in [
             "snapshot_id",
@@ -351,6 +360,21 @@ pub fn sarif(value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagination_error_after_a_successful_first_page_is_not_a_report() {
+        let first = json!({"snapshot_id":"snapshot","output":{"returned_items":1,"returned_relations":0,"continuation":{"next_cursor":"second"}}});
+        let mut calls = 0;
+        let error = collect_with(first, |cursor| {
+            calls += 1;
+            assert_eq!(cursor, "second");
+            Ok(json!({"error":{"code":"timeout","message":"second page failed"}}))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(error.to_string().contains("report pagination failed"));
+        assert!(error.to_string().contains("second page failed"));
+    }
 
     #[test]
     fn sarif_retains_old_coordinates_as_historical_and_escapes_current_uris() {

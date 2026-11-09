@@ -2,6 +2,20 @@ use super::*;
 use crate::{diff::LineDiff, model::SourceNote};
 use gpui::{HighlightStyle, StyledText};
 
+fn update_source_notes(
+    session: &mut Session,
+    update: impl FnOnce(&mut Vec<SourceNote>),
+    save: impl FnOnce(&Session) -> Result<()>,
+) -> Result<()> {
+    let previous = session.source_notes.clone();
+    update(&mut session.source_notes);
+    if let Err(error) = save(session) {
+        session.source_notes = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct DiffView {
     key: String,
@@ -120,14 +134,19 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.session.source_notes.push(SourceNote {
+        let note = SourceNote {
             file: self.source_file.clone(),
             side: self.source_side.clone(),
             file_hash: semweft_shared::digest(source),
             line: self.source_line,
             text,
-        });
-        match self.session.save(&self.launch.data) {
+        };
+        let saved = update_source_notes(
+            &mut self.session,
+            |notes| notes.push(note),
+            |session| session.save(&self.launch.data),
+        );
+        match saved {
             Ok(()) => {
                 self.source_note.update(cx, |input, cx| input.clear(cx));
                 self.message = "批注已绑定此侧源码内容".into();
@@ -183,8 +202,65 @@ impl Desktop {
                 {...(self.analysis.is_request()).then(|| rsx! { <ActionButton id="source-review-note" compact disabledIf={self.source_note.read(cx).value().trim().is_empty()} onClick={cx.listener(|this, _, _, cx| this.review_action("decide", Some("source".into()), "comment", cx))}>{"提交审查意见"}</ActionButton> })}
             </div>
             <div id="diff-notes" class="max-h-[100px] overflow-y-scroll px-2" text_size={px(10.)}>
-                {for (index, note) in notes { <div class="flex gap-2 py-1"><div class="flex-1">{format!("{}:{} · {}", note.side.to_uppercase(), note.line, note.text)}</div><IconButton id={SharedString::from(format!("source-note-{index}"))} icon="close" hint="删除批注" onClick={cx.listener(move |this, _, _, cx| { this.session.source_notes.remove(index); if let Err(error) = this.session.save(&this.launch.data) { this.message = error.to_string(); } cx.notify(); })} /></div> }}
+                {for (index, note) in notes { <div class="flex gap-2 py-1"><div class="flex-1">{format!("{}:{} · {}", note.side.to_uppercase(), note.line, note.text)}</div><IconButton id={SharedString::from(format!("source-note-{index}"))} icon="close" hint="删除批注" onClick={cx.listener(move |this, _, _, cx| { let saved = update_source_notes(&mut this.session, |notes| { notes.remove(index); }, |session| session.save(&this.launch.data)); if let Err(error) = saved { this.message = error.to_string(); } cx.notify(); })} /></div> }}
             </div>
         </div> }.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(text: &str) -> SourceNote {
+        SourceNote {
+            text: text.into(),
+            ..SourceNote::default()
+        }
+    }
+
+    #[test]
+    fn failed_note_changes_roll_back_and_do_not_leak_into_later_saves() {
+        let mut session = Session {
+            source_notes: vec![note("kept")],
+            ..Session::default()
+        };
+
+        let error = update_source_notes(
+            &mut session,
+            |notes| notes.push(note("failed addition")),
+            |_| Err(anyhow::anyhow!("injected add failure")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected add failure");
+        assert_eq!(session.source_notes.len(), 1);
+        assert_eq!(session.source_notes[0].text, "kept");
+
+        update_source_notes(
+            &mut session,
+            |notes| {
+                notes.remove(0);
+            },
+            |_| Err(anyhow::anyhow!("injected delete failure")),
+        )
+        .unwrap_err();
+        assert_eq!(session.source_notes.len(), 1);
+        assert_eq!(session.source_notes[0].text, "kept");
+
+        let mut persisted = Vec::new();
+        update_source_notes(
+            &mut session,
+            |notes| notes.push(note("later addition")),
+            |session| {
+                persisted = session.source_notes.clone();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let texts = persisted
+            .iter()
+            .map(|note| note.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["kept", "later addition"]);
     }
 }

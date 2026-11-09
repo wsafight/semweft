@@ -7,6 +7,24 @@ use gpui_rsx::{component, rsx};
 use std::ops::Range;
 use std::rc::Rc;
 
+/// Move a position within a list or tab strip without wrapping past either end.
+/// Returns `None` for empty collections and keys that are not navigation keys.
+pub(super) fn next_index(current: Option<usize>, len: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.filter(|index| *index < len);
+    match key {
+        "left" | "up" => Some(current.map_or(len - 1, |index| index.saturating_sub(1))),
+        "right" | "down" => Some(current.map_or(0, |index| (index + 1).min(len - 1))),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        "pageup" => Some(current.map_or(0, |index| index.saturating_sub(8))),
+        "pagedown" => Some(current.map_or(0, |index| (index + 8).min(len - 1))),
+        _ => None,
+    }
+}
+
 pub(super) trait ButtonClick: Fn(&ClickEvent, &mut Window, &mut App) {}
 impl<F: Fn(&ClickEvent, &mut Window, &mut App)> ButtonClick for F {}
 
@@ -40,8 +58,9 @@ pub(super) fn IconButton(
 ) -> impl IntoElement {
     rsx! {
         <button id={id} class="w-[28px] h-[28px] flex items-center justify-center rounded-md cursor-pointer"
+            focusable tabIndex={0} tabStop={!disabled}
             whenClass={(active, "bg-[#e6f2ed]")} whenClass={(disabled, "opacity-30 cursor-default")}
-            hoverClass="bg-[#e9edf3]"
+            hoverClass="bg-[#e9edf3]" focusClass="bg-[#dcebe4]"
             tooltip={move |_, cx| cx.new(|_| HoverLabel(hint.clone())).into()}
             onClick={move |event, window, cx| { if !disabled { on_click(event, window, cx); } }}>
             <Icon name={icon} color={if active { GREEN } else { MUTED }} size={15u32} />
@@ -113,11 +132,12 @@ pub(super) fn ActionButton(
 ) -> impl IntoElement {
     rsx! {
         <button styled id={id} class="h-[32px] px-3 flex-shrink-0 flex items-center justify-center gap-2 rounded-lg border bg-white text-[#475467] border-[#e3e7ee] font-medium cursor-pointer"
+            focusable tabIndex={0} tabStop={!disabled}
             text_size={px(if compact { 10. } else { 12. })}
             whenClass={(compact, "h-[26px] px-2")}
             whenClass={(active, "bg-[#e6f2ed] text-[#237b62] border-[#cfe4da]")}
             whenClass={(disabled, "opacity-50 cursor-default")}
-            hoverClass="bg-[#f1f4f7]" activeClass="bg-[#e3e9ef]"
+            hoverClass="bg-[#f1f4f7]" activeClass="bg-[#e3e9ef]" focusClass="border-[#267b62] bg-[#eef6f2]"
             onClick={move |event, window, cx| {
                 if !disabled { on_click(event, window, cx); }
             }}>
@@ -279,5 +299,33 @@ impl RenderOnce for Section {
                 {...self.children}
             </section>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_index;
+
+    #[test]
+    fn keyboard_navigation_handles_empty_filtered_and_boundary_positions() {
+        assert_eq!(next_index(None, 0, "down"), None);
+        assert_eq!(next_index(None, 3, "down"), Some(0));
+        assert_eq!(next_index(None, 3, "up"), Some(2));
+        assert_eq!(next_index(Some(7), 3, "down"), Some(0));
+        assert_eq!(next_index(Some(0), 3, "up"), Some(0));
+        assert_eq!(next_index(Some(2), 3, "down"), Some(2));
+        assert_eq!(next_index(Some(1), 3, "home"), Some(0));
+        assert_eq!(next_index(Some(1), 3, "end"), Some(2));
+        assert_eq!(next_index(Some(1), 3, "enter"), None);
+    }
+
+    #[test]
+    fn keyboard_paging_is_bounded_and_non_text_keys_are_ignored() {
+        assert_eq!(next_index(Some(3), 20, "pageup"), Some(0));
+        assert_eq!(next_index(Some(15), 20, "pagedown"), Some(19));
+        assert_eq!(next_index(Some(1), 20, "left"), Some(0));
+        assert_eq!(next_index(Some(1), 20, "right"), Some(2));
+        assert_eq!(next_index(Some(1), 20, "a"), None);
+        assert_eq!(next_index(Some(1), 20, "space"), None);
     }
 }

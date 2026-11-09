@@ -300,7 +300,7 @@ pub fn tool_schema(name: &str) -> Value {
         "context_pack" => {
             required.push("budget");
             props.extend(Map::from_iter([
-                ("budget".into(), integer(20000, 1, 10000000)),
+                ("budget".into(), integer(20000, MIN_BUDGET, 10000000)),
                 ("symbol".into(), string()),
                 ("task".into(), string()),
                 ("tokenizer".into(), string()),
@@ -392,7 +392,15 @@ pub fn tool_schema(name: &str) -> Value {
     }
     let mut schema = object(Value::Object(props), &required);
     if schema["properties"].get("cursor").is_some() {
-        schema["anyOf"] = json!([{"required":["cursor"]},{"required":required}]);
+        let non_cursor = if name == "agent_preflight" {
+            json!({"anyOf":[
+                {"required":["files"],"properties":{"files":{"minItems":1}}},
+                {"required":["symbols"],"properties":{"symbols":{"minItems":1}}},
+            ]})
+        } else {
+            json!({"required":required})
+        };
+        schema["anyOf"] = json!([{"required":["cursor"]},non_cursor]);
         schema["required"] = json!([]);
     }
     schema
@@ -485,6 +493,18 @@ pub fn validate(tool: &str, args: &Value) -> Result<()> {
         bail!("capability_unsupported: unknown tool {tool}");
     }
     let cursor = args.get("cursor").is_some();
+    // Preserve the execution error contract while advertising the same lower bound in the schema.
+    if tool == "context_pack"
+        && !cursor
+        && let Some(budget) = args["budget"].as_u64()
+        && budget < MIN_BUDGET
+    {
+        return Err(failure(
+            "budget_too_small",
+            "budget cannot hold response metadata and an omission page",
+            json!({"requested":budget,"min_budget":MIN_BUDGET,"token_count_mode":"estimated"}),
+        ));
+    }
     let schema = tool_schema(tool);
     check(&schema, args, tool, cursor)?;
     if cursor {
@@ -519,6 +539,15 @@ pub fn validate(tool: &str, args: &Value) -> Result<()> {
         if args.get(key).is_none() {
             bail!("invalid_argument: missing {tool}.{key}");
         }
+    }
+    if tool == "agent_preflight"
+        && !["files", "symbols"].iter().any(|key| {
+            args[*key]
+                .as_array()
+                .is_some_and(|values| !values.is_empty())
+        })
+    {
+        bail!("invalid_argument: preflight requires files or symbols");
     }
     if args.get("semantic_epoch").is_some() && args.get("snapshot_id").is_none() {
         bail!("invalid_argument: semantic_epoch requires snapshot_id");
@@ -580,8 +609,20 @@ pub fn validate(tool: &str, args: &Value) -> Result<()> {
 }
 
 pub fn safe_relative(path: &str) -> Result<PathBuf> {
+    let raw = path;
     let path = Path::new(path);
-    if path.as_os_str().is_empty()
+    // Workspace paths use '/' on every platform; reject Windows-only forms on Unix too.
+    let windows_drive = raw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && raw.as_bytes().get(1) == Some(&b':');
+    if raw.is_empty()
+        || raw.contains('\\')
+        || windows_drive
+        || raw
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
         || path
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -640,6 +681,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn preflight_requires_a_nonempty_target_unless_paginating() {
+        let schema = tool_schema("agent_preflight");
+        let alternatives = schema["anyOf"][1]["anyOf"].as_array().unwrap();
+        for target in ["files", "symbols"] {
+            assert!(alternatives.iter().any(|alternative| {
+                alternative["required"] == json!([target])
+                    && alternative["properties"][target]["minItems"] == 1
+            }));
+        }
+        for args in [
+            json!({"files":["src/lib.rs"]}),
+            json!({"symbols":["entry"]}),
+            json!({"files":["src/lib.rs"],"symbols":["entry"]}),
+            json!({"files":[],"symbols":["entry"]}),
+            json!({"files":["src/lib.rs"],"symbols":[]}),
+            json!({"cursor":"next"}),
+            json!({"cursor":"next","files":[]}),
+        ] {
+            validate("agent_preflight", &args).unwrap();
+        }
+        for args in [
+            json!({}),
+            json!({"files":[]}),
+            json!({"symbols":[]}),
+            json!({"files":[],"symbols":[]}),
+            json!({"files":[""]}),
+            json!({"symbols":[""]}),
+        ] {
+            let error = validate("agent_preflight", &args).unwrap_err();
+            assert_eq!(
+                error_value(&error)["error"]["code"],
+                "invalid_argument",
+                "{args}"
+            );
+        }
     }
 
     #[test]
@@ -1090,6 +1169,21 @@ mod contract_tests {
 
     #[test]
     fn context_pack_requires_budget_and_exactly_one_of_symbol_and_task() {
+        let schema = tool_schema("context_pack");
+        assert_eq!(schema["properties"]["budget"]["minimum"], MIN_BUDGET);
+        let too_small = validate(
+            "context_pack",
+            &json!({"snapshot_id":"s","budget":MIN_BUDGET - 1,"symbol":"x"}),
+        )
+        .unwrap_err();
+        assert_eq!(error_value(&too_small)["error"]["code"], "budget_too_small");
+        assert!(
+            validate(
+                "context_pack",
+                &json!({"snapshot_id":"s","budget":MIN_BUDGET,"symbol":"x"})
+            )
+            .is_ok()
+        );
         let base = json!({"snapshot_id": "s", "budget": 20000});
         assert!(validate("context_pack", &json!({"snapshot_id": "s", "symbol": "x"})).is_err());
         assert!(
@@ -1157,15 +1251,35 @@ mod contract_tests {
     }
 
     #[test]
-    fn safe_relative_accepts_normalized_paths_and_rejects_traversal() {
+    fn safe_relative_accepts_only_canonical_workspace_relative_paths() {
         assert_eq!(
             safe_relative("src/lib.rs").unwrap(),
             PathBuf::from("src/lib.rs")
         );
         assert_eq!(safe_relative("a").unwrap(), PathBuf::from("a"));
         assert_eq!(safe_relative("a/b/c").unwrap(), PathBuf::from("a/b/c"));
-        assert_eq!(safe_relative("a//b").unwrap(), PathBuf::from("a//b"));
-        for path in ["", ".", "..", "./a", "../a", "a/../b", "/abs"] {
+        for path in [
+            "",
+            ".",
+            "..",
+            "./a",
+            "a/.",
+            "a/./b",
+            "../a",
+            "a/../b",
+            "a/..",
+            "/abs",
+            "a//b",
+            "a///b",
+            "a/",
+            "//server/share",
+            r"C:\abs",
+            "C:/abs",
+            "C:relative",
+            r"\\server\share",
+            r"\rooted",
+            r"a\b",
+        ] {
             let error = safe_relative(path).unwrap_err();
             assert_eq!(
                 error_value(&error)["error"]["code"],

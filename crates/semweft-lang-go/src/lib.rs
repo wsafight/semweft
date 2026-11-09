@@ -3,7 +3,7 @@ use semweft_core::*;
 use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser, Tree};
 
-pub const PARSER_VERSION: &str = "tree-sitter-go@0.25;extractor@0.1-experimental";
+pub const PARSER_VERSION: &str = "tree-sitter-go@0.25;extractor@0.2-multi-name-declarations";
 pub fn language() -> tree_sitter::Language {
     tree_sitter_go::LANGUAGE.into()
 }
@@ -139,82 +139,96 @@ fn extract(
     };
     let mut nested = scope.to_vec();
     let mut caller = owner.map(str::to_owned);
-    if let (Some(kind), Some(name)) = (kind, node.child_by_field_name("name")) {
-        if node.kind() == "method_declaration"
-            && let Some(receiver) = node.child_by_field_name("receiver")
-        {
-            let source = text(receiver, file).trim_matches(['(', ')', ' ']);
-            nested.push(
-                source
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or(source)
-                    .trim_start_matches('*')
-                    .into(),
-            );
-        }
-        let name_text = text(name, file).to_owned();
-        nested.push(name_text.clone());
-        let qualified = format!("{path}::{}", nested.join("::"));
-        let id = identity("sym", &[&qualified, kind, &name.start_byte().to_string()]);
-        let body = node.child_by_field_name("body").or_else(|| {
-            node.child_by_field_name("type")
-                .filter(|n| matches!(n.kind(), "struct_type" | "interface_type"))
-        });
-        let signature = file.content
-            [node.start_byte()..body.map_or(node.end_byte(), |b| b.start_byte())]
-            .trim()
-            .to_owned();
-        facts.symbols.push(Symbol {
-            symbol_id: id.clone(),
-            name: name_text.clone(),
-            qualified_name: qualified,
-            kind: kind.into(),
-            file: path.into(),
-            file_hash: file.file_hash.clone(),
-            span: span(node),
-            name_span: span(name),
-            signature,
-        });
-        let mut comments = vec![];
-        let documented = node
-            .parent()
-            .filter(|p| {
-                matches!(
-                    p.kind(),
-                    "type_declaration" | "const_declaration" | "var_declaration"
-                )
-            })
-            .filter(|_| node.prev_named_sibling().is_none())
-            .unwrap_or(node);
-        let mut previous = documented.prev_named_sibling();
-        while let Some(comment) = previous.filter(|n| n.kind() == "comment") {
-            comments.push(
-                text(comment, file)
-                    .trim_start_matches("//")
-                    .trim_start_matches("/*")
-                    .trim_end_matches("*/")
+    if let Some(kind) = kind {
+        let mut name_cursor = node.walk();
+        let names = node
+            .children_by_field_name("name", &mut name_cursor)
+            .filter(|name| name.is_named())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            if node.kind() == "method_declaration"
+                && let Some(receiver) = node.child_by_field_name("receiver")
+            {
+                let source = text(receiver, file).trim_matches(['(', ')', ' ']);
+                nested.push(
+                    source
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(source)
+                        .trim_start_matches('*')
+                        .into(),
+                );
+            }
+            let multiple_names = names.len() > 1;
+            for name in names {
+                let name_text = text(name, file).to_owned();
+                let mut symbol_scope = nested.clone();
+                symbol_scope.push(name_text.clone());
+                let qualified = format!("{path}::{}", symbol_scope.join("::"));
+                let id = identity("sym", &[&qualified, kind, &name.start_byte().to_string()]);
+                let body = node.child_by_field_name("body").or_else(|| {
+                    node.child_by_field_name("type")
+                        .filter(|n| matches!(n.kind(), "struct_type" | "interface_type"))
+                });
+                let signature = file.content
+                    [node.start_byte()..body.map_or(node.end_byte(), |b| b.start_byte())]
                     .trim()
-                    .to_owned(),
-            );
-            previous = comment.prev_named_sibling();
-        }
-        comments.reverse();
-        facts.declarations.insert(
-            id.clone(),
-            DeclarationInfo {
-                docs: comments.join("\n"),
-                visibility: if name_text.chars().next().is_some_and(char::is_uppercase) {
-                    "public"
-                } else {
-                    "private"
+                    .to_owned();
+                facts.symbols.push(Symbol {
+                    symbol_id: id.clone(),
+                    name: name_text.clone(),
+                    qualified_name: qualified,
+                    kind: kind.into(),
+                    file: path.into(),
+                    file_hash: file.file_hash.clone(),
+                    span: span(node),
+                    name_span: span(name),
+                    signature,
+                });
+                let mut comments = vec![];
+                let documented = node
+                    .parent()
+                    .filter(|p| {
+                        matches!(
+                            p.kind(),
+                            "type_declaration" | "const_declaration" | "var_declaration"
+                        )
+                    })
+                    .filter(|_| node.prev_named_sibling().is_none())
+                    .unwrap_or(node);
+                let mut previous = documented.prev_named_sibling();
+                while let Some(comment) = previous.filter(|n| n.kind() == "comment") {
+                    comments.push(
+                        text(comment, file)
+                            .trim_start_matches("//")
+                            .trim_start_matches("/*")
+                            .trim_end_matches("*/")
+                            .trim()
+                            .to_owned(),
+                    );
+                    previous = comment.prev_named_sibling();
                 }
-                .into(),
-                test_only: path.ends_with("_test.go"),
-                attributes: vec![],
-            },
-        );
-        caller = Some(id);
+                comments.reverse();
+                facts.declarations.insert(
+                    id.clone(),
+                    DeclarationInfo {
+                        docs: comments.join("\n"),
+                        visibility: if name_text.chars().next().is_some_and(char::is_uppercase) {
+                            "public"
+                        } else {
+                            "private"
+                        }
+                        .into(),
+                        test_only: path.ends_with("_test.go"),
+                        attributes: vec![],
+                    },
+                );
+                if !multiple_names {
+                    nested = symbol_scope;
+                    caller = Some(id);
+                }
+            }
+        }
     }
     if node.kind() == "func_literal" {
         caller = None;
@@ -464,6 +478,121 @@ mod extraction_tests {
         assert_eq!(
             facts.declarations[&symbol(&facts, "Reader").symbol_id].docs,
             "Reader docs."
+        );
+    }
+
+    #[test]
+    fn multi_name_declarations_align_each_name_with_scip_ranges() {
+        let facts = analyze(&[(
+            "multi.go",
+            "package multi\n// Constants.\nconst A, B = len(\"a\"), len(\"b\")\n// Variables.\nvar C, D int\ntype Box struct {\n// Fields.\nE, F int\n}\nfunc use(box Box) int {\nreturn A + B + C + D + box.E + box.F\n}\n",
+        )]);
+        let cases = [
+            (
+                "A",
+                "const",
+                "multi.go::A",
+                "Constants.",
+                "A, B = len(\"a\"), len(\"b\")",
+                3,
+                7,
+            ),
+            (
+                "B",
+                "const",
+                "multi.go::B",
+                "Constants.",
+                "A, B = len(\"a\"), len(\"b\")",
+                3,
+                10,
+            ),
+            ("C", "static", "multi.go::C", "Variables.", "C, D int", 5, 5),
+            ("D", "static", "multi.go::D", "Variables.", "C, D int", 5, 8),
+            (
+                "E",
+                "field",
+                "multi.go::Box::E",
+                "Fields.",
+                "E, F int",
+                8,
+                1,
+            ),
+            (
+                "F",
+                "field",
+                "multi.go::Box::F",
+                "Fields.",
+                "E, F int",
+                8,
+                4,
+            ),
+        ];
+        let use_id = symbol(&facts, "use").symbol_id.clone();
+        for (name, kind, qualified, docs, signature, line, column) in cases {
+            let matching = facts
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.name == name)
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1, "duplicate symbol for {name}");
+            let symbol = matching[0];
+            assert_eq!(symbol.kind, kind, "{name}");
+            assert_eq!(symbol.qualified_name, qualified, "{name}");
+            assert_eq!(symbol.signature, signature, "{name}");
+            assert_eq!(facts.declarations[&symbol.symbol_id].docs, docs, "{name}");
+            assert_eq!(
+                symbol.name_span,
+                Span {
+                    start: Position { line, column },
+                    end: Position {
+                        line,
+                        column: column + 1,
+                    },
+                },
+                "SCIP definition range for {name}"
+            );
+            assert!(
+                !facts
+                    .occurrences
+                    .iter()
+                    .any(|occurrence| occurrence.span == symbol.name_span),
+                "declaration {name} must not also be a reference occurrence"
+            );
+            assert!(
+                facts.occurrences.iter().any(|occurrence| {
+                    occurrence.name == name
+                        && occurrence.span.start.line == 11
+                        && occurrence.kind == "read"
+                        && occurrence.enclosing_symbol_id.as_deref() == Some(&use_id)
+                }),
+                "missing aligned reference for {name}: {:?}",
+                facts.occurrences
+            );
+        }
+        assert_eq!(symbol(&facts, "A").span, symbol(&facts, "B").span);
+        assert_eq!(symbol(&facts, "C").span, symbol(&facts, "D").span);
+        assert_eq!(symbol(&facts, "E").span, symbol(&facts, "F").span);
+        let constant_calls = facts
+            .calls
+            .iter()
+            .filter(|call| call.expression == "len")
+            .collect::<Vec<_>>();
+        assert_eq!(constant_calls.len(), 2);
+        assert!(constant_calls.iter().all(|call| call.caller_id.is_none()));
+        let var_type = facts
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "int" && occurrence.span.start.line == 5)
+            .unwrap();
+        assert_eq!(var_type.enclosing_symbol_id, None);
+        let field_type = facts
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.name == "int" && occurrence.span.start.line == 8)
+            .unwrap();
+        assert_eq!(
+            field_type.enclosing_symbol_id.as_deref(),
+            Some(symbol(&facts, "Box").symbol_id.as_str())
         );
     }
 

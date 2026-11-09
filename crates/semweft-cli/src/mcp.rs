@@ -6,7 +6,10 @@ use rmcp::{
     service::{RequestContext, RoleServer},
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone)]
 struct Bridge {
@@ -52,12 +55,31 @@ impl ServerHandler for Bridge {
         let id = format!("{}:{:?}", self.session, context.id);
         let worker_id = id.clone();
         let lease = self.lease.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            daemon::call_with_id(&resolved, &lease, &name, args, &worker_id)
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            daemon::call_with_id_cancellable(
+                &resolved,
+                &lease,
+                &name,
+                args,
+                &worker_id,
+                Some(&worker_cancelled),
+            )
         });
         let value = tokio::select! {
-            result=task=>match result {Ok(Ok(value))=>value,Ok(Err(error))=>query::error_value(&error),Err(error)=>query::error_value(&anyhow::anyhow!("internal_error: {error}"))},
-            _=context.ct.cancelled()=>{let resolved=self.resolved.clone();tokio::task::spawn_blocking(move ||daemon::call(&resolved,"__cancel",serde_json::json!({"id":id})));serde_json::json!({"schema_version":"0.1","error":{"code":"cancelled","message":"client cancelled this query"}})},
+            result=&mut task=>match result {Ok(Ok(value))=>value,Ok(Err(error))=>query::error_value(&error),Err(error)=>query::error_value(&anyhow::anyhow!("internal_error: {error}"))},
+            _=context.ct.cancelled()=>{
+                cancelled.store(true,Ordering::SeqCst);
+                let resolved=self.resolved.clone();
+                // Signal the daemon independently, then reap both blocking tasks.
+                // The request task observes the flag while polling and drops its
+                // socket; neither task is left detached after this handler returns.
+                let cancel=tokio::task::spawn_blocking(move ||daemon::call(&resolved,"__cancel",serde_json::json!({"id":id,"timeout_ms":1000})));
+                let _=task.await;
+                let _=cancel.await;
+                serde_json::json!({"schema_version":"0.1","error":{"code":"cancelled","message":"client cancelled this query"}})
+            },
         };
         Ok(if value.get("error").is_some() {
             CallToolResult::structured_error(value)
@@ -72,13 +94,26 @@ pub async fn serve(resolved: Resolved) -> Result<()> {
     let resolved = Arc::new(resolved);
     let monitor_resolved = resolved.clone();
     let monitor_lease = lease.clone();
+    let monitor_cancelled = Arc::new(AtomicBool::new(false));
+    let monitor_flag = monitor_cancelled.clone();
     let monitor = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if monitor_flag.load(Ordering::SeqCst) {
+                break;
+            }
             let resolved = monitor_resolved.clone();
             let lease = monitor_lease.clone();
-            let _ = tokio::task::spawn_blocking(move || lease.lock().unwrap().reconnect(&resolved))
-                .await;
+            let cancelled = monitor_flag.clone();
+            // Await each probe before starting another. reconnect_cancellable
+            // bounds both the socket exchange and shutdown cleanup.
+            let _ = tokio::task::spawn_blocking(move || {
+                lease
+                    .lock()
+                    .unwrap()
+                    .reconnect_cancellable(&resolved, Some(&cancelled))
+            })
+            .await;
         }
     });
     let result = async {
@@ -94,6 +129,10 @@ pub async fn serve(resolved: Resolved) -> Result<()> {
         Ok(())
     }
     .await;
-    monitor.abort();
+    // Do not abort the monitor while its spawn_blocking child is running:
+    // aborting only the async parent would detach that child. The flag wakes
+    // bounded reconnect reads and awaiting the parent reaps the child.
+    monitor_cancelled.store(true, Ordering::SeqCst);
+    let _ = monitor.await;
     result
 }

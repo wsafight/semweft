@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 if not (ROOT / 'Cargo.toml').exists():
@@ -124,6 +125,21 @@ def demo():
     return workspace
 
 
+def atomic_write_text(destination, content):
+    """Replace an export without a shared temporary name or partial JSON."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f'.{destination.name}.', suffix='.tmp', dir=destination.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def export(workspace, destination, example=False):
     binary = Path(os.environ.get('SEMWEFT_BIN', str(ROOT / 'target/debug/semweft')))
     env = {**os.environ, 'SEMWEFT_CACHE_DIR': str(BUILD / 'cache'), 'SEMWEFT_CONFIG_DIR': str(BUILD / 'config')}
@@ -238,10 +254,7 @@ def export(workspace, destination, example=False):
         'impact': impact, 'impact_error': impact_error, 'sources': sources, 'base_sources': base_sources,
         'branch': branch,
     }
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + '.tmp')
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
-    temporary.replace(destination)
+    atomic_write_text(destination, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
     print(json.dumps({'workspace': str(workspace), 'symbols': len(symbols.get('symbols', [])),
                       'relations': len(impact.get('relations', [])), 'output': str(destination)}, ensure_ascii=False))
 

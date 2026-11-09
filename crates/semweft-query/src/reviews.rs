@@ -7,9 +7,95 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+fn versions(rules: &Value) -> BTreeMap<String, String> {
+    rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| {
+            Some((
+                rule["id"].as_str()?.to_owned(),
+                rule["version"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+fn rule_registry() -> BTreeMap<String, String> {
+    let mut registry = versions(&verify::rules());
+    registry.insert(
+        "architecture_layer_direction".into(),
+        architecture::RULE_VERSION.into(),
+    );
+    registry.insert("protected_region".into(), "1".into());
+    registry.extend(
+        crate::contracts::rules()
+            .into_iter()
+            .map(|rule| (rule.to_owned(), "1".into())),
+    );
+    registry
+}
+
+fn canonical_rules(
+    versions: BTreeMap<String, String>,
+    architecture: Value,
+    risk_model: Value,
+) -> Value {
+    json!({"versions":versions,"registry":rule_registry(),"architecture":architecture,"risk_model":risk_model})
+}
+
 fn rules(report: &Value) -> Value {
-    json!({"versions":report["verification"]["rules"].as_array().into_iter().flatten().filter_map(|rule| Some((rule["id"].as_str()?,rule["version"].as_str()?))).collect::<BTreeMap<_,_>>(),
-        "architecture":report["architecture"]["rules_digest"],"risk_model":report["risk_summary"]["scoring"]})
+    canonical_rules(
+        versions(&report["verification"]["rules"]),
+        report["architecture"]["rules_digest"].clone(),
+        report["risk_summary"]["scoring"].clone(),
+    )
+}
+
+fn current_versions(report: &Value) -> BTreeMap<String, String> {
+    let reported = versions(&report["verification"]["rules"]);
+    let verify = versions(&verify::rules());
+    let has_verify = reported.keys().any(|id| verify.contains_key(id));
+    let has_guard = report["guard"].is_object();
+    let has_architecture = report["architecture"].is_object();
+    let has_contracts = report["contract_summary"].is_object();
+    let mut current = BTreeMap::new();
+    if (!has_guard && !has_architecture && !has_contracts)
+        || report["guard"]["phase"] == "after"
+        || has_verify
+    {
+        current.extend(verify);
+    }
+    if has_guard || reported.contains_key("protected_region") {
+        current.insert("protected_region".into(), "1".into());
+    }
+    if has_architecture || reported.contains_key("architecture_layer_direction") {
+        current.insert(
+            "architecture_layer_direction".into(),
+            architecture::RULE_VERSION.into(),
+        );
+    }
+    let contracts = crate::contracts::rules()
+        .into_iter()
+        .map(|rule| (rule.to_owned(), "1".into()))
+        .collect::<BTreeMap<_, _>>();
+    if has_contracts || reported.keys().any(|id| contracts.contains_key(id)) {
+        current.extend(contracts);
+    }
+    current
+}
+
+fn current_rules(report: &Value, stored: &StoredView) -> Result<Value> {
+    let architecture = if report["architecture"].is_null() {
+        Value::Null
+    } else {
+        json!(architecture::policy(stored, &json!({}))?.digest()?)
+    };
+    Ok(canonical_rules(
+        current_versions(report),
+        architecture,
+        json!(crate::risk_inputs::MODEL),
+    ))
 }
 
 fn build(
@@ -317,11 +403,7 @@ fn load(resolved: &config::Resolved, id: &str) -> Result<Value> {
 }
 
 /// Cheap wake-up signal for waiters: revision and coarse state, without a scan.
-pub fn status(
-    resolved: &config::Resolved,
-    engine: &crate::Engine,
-    id: &str,
-) -> Result<Value> {
+pub fn status(resolved: &config::Resolved, engine: &crate::Engine, id: &str) -> Result<Value> {
     let record = load(resolved, id)?;
     let entries = if record["kind"] == "request" {
         events(resolved, &record)?
@@ -347,55 +429,22 @@ pub fn status(
             _ => "in_review",
         }
     };
-    Ok(json!({"schema_version":"0.1","review_id":id,"revision":revision,"state":state,"conclusion":conclusion}))
+    Ok(
+        json!({"schema_version":"0.1","review_id":id,"revision":revision,"state":state,"conclusion":conclusion}),
+    )
 }
 
 pub(crate) fn get(resolved: &config::Resolved, stored: &StoredView, id: &str) -> Result<Value> {
     let mut record = load(resolved, id)?;
-    let current_versions = verify::rules()
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|rule| {
-            Some((
-                rule["id"].as_str()?.to_owned(),
-                rule["version"].as_str()?.to_owned(),
-            ))
-        })
-        .chain([
-            (
-                "architecture_layer_direction".into(),
-                architecture::RULE_VERSION.into(),
-            ),
-            ("protected_region".into(), "1".into()),
-        ])
-        .chain(
-            crate::contracts::rules()
-                .into_iter()
-                .map(|rule| (rule.to_owned(), "1".into())),
-        )
-        .collect::<BTreeMap<_, _>>();
-    let versions_match = record["rule_bindings"]["versions"]
-        .as_object()
-        .is_some_and(|rules| {
-            rules.iter().all(|(id, version)| {
-                current_versions
-                    .get(id)
-                    .is_some_and(|current| version == current)
-            })
-        });
-    let policy_matches = record["rule_bindings"]["architecture"].is_null()
-        || record["rule_bindings"]["architecture"]
-            == architecture::policy(stored, &json!({}))?.digest()?;
+    let canonical_current = current_rules(&record["report"], stored)?;
+    let rules_match = record["rule_bindings"] == canonical_current;
     let snapshot_matches = record["snapshot_id"] == stored.view.snapshot.snapshot_id
         && record["epochs"]["semantic"] == stored.view.epochs.semantic_epoch;
-    let risk_matches = record["rule_bindings"]["risk_model"].is_null()
-        || record["rule_bindings"]["risk_model"] == crate::risk_inputs::MODEL;
     record["review_id"] = json!(id);
-    record["validity"] = json!({"snapshot_matches":snapshot_matches,"rules_match":versions_match && policy_matches && risk_matches,
-        "approval_applies":record["conclusion"] == "approve" && snapshot_matches && versions_match && policy_matches && risk_matches,
+    record["validity"] = json!({"snapshot_matches":snapshot_matches,"rules_match":rules_match,
+        "approval_applies":record["conclusion"] == "approve" && snapshot_matches && rules_match,
         "current_snapshot_id":stored.view.snapshot.snapshot_id,"current_semantic_epoch":stored.view.epochs.semantic_epoch,
-        "reason":"Approval applies only to the bound analysis view and rule versions, never to later edits"});
+        "reason":"Approval applies only to the bound analysis view and complete canonical rule binding, never to later edits"});
     if record["kind"] == "request" {
         let entries = events(resolved, &record)?;
         apply_events(&mut record, entries);

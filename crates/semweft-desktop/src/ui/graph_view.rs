@@ -7,18 +7,105 @@ use std::{
     rc::Rc,
 };
 
+type RelationPair = (String, String);
+type RelationPairs = BTreeSet<RelationPair>;
+
+#[derive(Clone, Copy)]
+struct GraphInput<'a> {
+    workspace: &'a std::path::Path,
+    review: &'a str,
+    head_snapshot: &'a str,
+    base_snapshot: &'a str,
+    navigation_generation: u64,
+    relations: usize,
+    nodes: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct GraphIdentity {
+    workspace: PathBuf,
+    review: String,
+    head_snapshot: String,
+    base_snapshot: String,
+    navigation_generation: u64,
+    relations: usize,
+    nodes: usize,
+}
+
+impl GraphIdentity {
+    fn new(input: GraphInput<'_>) -> Self {
+        Self {
+            workspace: input.workspace.to_owned(),
+            review: input.review.into(),
+            head_snapshot: input.head_snapshot.into(),
+            base_snapshot: input.base_snapshot.into(),
+            navigation_generation: input.navigation_generation,
+            relations: input.relations,
+            nodes: input.nodes,
+        }
+    }
+
+    fn matches(&self, input: GraphInput<'_>) -> bool {
+        self.workspace == input.workspace
+            && self.review == input.review
+            && self.head_snapshot == input.head_snapshot
+            && self.base_snapshot == input.base_snapshot
+            && self.navigation_generation == input.navigation_generation
+            && self.relations == input.relations
+            && self.nodes == input.nodes
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct LayoutKey {
-    view: String,
+    identity: GraphIdentity,
     side: String,
     root: String,
     file: String,
-    relations: usize,
-    nodes: usize,
     dependencies: bool,
     comparison: bool,
     grouped: bool,
     collapsed: BTreeSet<String>,
+}
+
+struct ComparisonPairs {
+    review: String,
+    added: RelationPairs,
+    removed: RelationPairs,
+}
+
+struct PlacedDiagramCache {
+    base: Rc<Diagram>,
+    mode: usize,
+    positions_revision: u64,
+    placed: Rc<Diagram>,
+}
+
+impl PlacedDiagramCache {
+    fn matches(&self, base: &Rc<Diagram>, mode: usize, positions_revision: u64) -> bool {
+        Rc::ptr_eq(&self.base, base)
+            && self.mode == mode
+            && self.positions_revision == positions_revision
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EdgeLine {
+    from: (f32, f32),
+    to: (f32, f32),
+    uncertain: bool,
+    highlighted: bool,
+    recursive: bool,
+    change: i8,
+}
+
+struct EdgeLinesCache {
+    diagram: Rc<Diagram>,
+    zoom: u32,
+    pan_x: u32,
+    pan_y: u32,
+    selected: String,
+    lines: Rc<Vec<EdgeLine>>,
 }
 
 pub(super) struct GraphView {
@@ -37,13 +124,10 @@ pub(super) struct GraphView {
     minimap_origin: Rc<Cell<(f32, f32)>>,
     search_index: usize,
     layout: RefCell<Option<(LayoutKey, Rc<Diagram>)>>,
-    placed: RefCell<Option<(usize, usize, u64, Rc<Diagram>)>>,
+    placed: RefCell<Option<PlacedDiagramCache>>,
+    edge_lines: RefCell<Option<EdgeLinesCache>>,
     positions_revision: u64,
-    comparison_pairs: Option<(
-        String,
-        BTreeSet<(String, String)>,
-        BTreeSet<(String, String)>,
-    )>,
+    comparison_pairs: Option<ComparisonPairs>,
 }
 
 impl Default for GraphView {
@@ -65,6 +149,7 @@ impl Default for GraphView {
             search_index: 0,
             layout: RefCell::default(),
             placed: RefCell::default(),
+            edge_lines: RefCell::default(),
             positions_revision: 0,
             comparison_pairs: None,
         }
@@ -74,12 +159,10 @@ impl Default for GraphView {
 impl LayoutKey {
     /// Compare against the live state without cloning strings or the collapsed set.
     fn matches(&self, desktop: &Desktop) -> bool {
-        self.view == desktop.data.review_key
+        self.identity.matches(desktop.graph_input())
             && self.side == desktop.navigation_side
             && self.root == desktop.navigation_symbol
             && self.file == desktop.source_file
-            && self.relations == desktop.navigation.result.relations.len()
-            && self.nodes == desktop.navigation.result.nodes.len()
             && self.dependencies == desktop.graph_view.dependencies
             && self.comparison == desktop.graph_view.comparison
             && self.grouped == desktop.graph_view.grouped
@@ -87,7 +170,7 @@ impl LayoutKey {
     }
 }
 
-fn comparison_pairs(raw: &Value) -> (BTreeSet<(String, String)>, BTreeSet<(String, String)>) {
+fn comparison_pairs(raw: &Value) -> (RelationPairs, RelationPairs) {
     let pairs = |field: &str| {
         raw["impact"]["relation_changes"][field]
             .as_array()
@@ -105,6 +188,18 @@ fn comparison_pairs(raw: &Value) -> (BTreeSet<(String, String)>, BTreeSet<(Strin
 }
 
 impl Desktop {
+    fn graph_input(&self) -> GraphInput<'_> {
+        GraphInput {
+            workspace: &self.data.workspace,
+            review: &self.data.review_key,
+            head_snapshot: &self.data.symbols.snapshot_id,
+            base_snapshot: &self.data.base_symbols.snapshot_id,
+            navigation_generation: self.navigation.generation,
+            relations: self.navigation.result.relations.len(),
+            nodes: self.navigation.result.nodes.len(),
+        }
+    }
+
     fn graph_key(&self) -> String {
         format!(
             "{}/{}/{}/{}/{}/{}/{}/{}",
@@ -175,24 +270,80 @@ impl Desktop {
         let base = self.diagram();
         let mode = self.graph_view.mode;
         let revision = self.graph_view.positions_revision;
-        let pointer = Rc::as_ptr(&base) as usize;
-        if let Some((cached_pointer, cached_mode, cached_revision, placed)) =
-            self.graph_view.placed.borrow().as_ref()
-            && *cached_pointer == pointer
-            && *cached_mode == mode
-            && *cached_revision == revision
+        if let Some(cached) = self.graph_view.placed.borrow().as_ref()
+            && cached.matches(&base, mode, revision)
         {
-            return placed.clone();
+            return cached.placed.clone();
         }
         let placed = if mode == 0 && self.graph_view.positions.is_empty() {
-            base
+            base.clone()
         } else {
             let mut diagram = (*base).clone();
             diagram.arrange(mode, &self.graph_view.positions);
             Rc::new(diagram)
         };
-        *self.graph_view.placed.borrow_mut() = Some((pointer, mode, revision, placed.clone()));
+        *self.graph_view.placed.borrow_mut() = Some(PlacedDiagramCache {
+            base,
+            mode,
+            positions_revision: revision,
+            placed: placed.clone(),
+        });
         placed
+    }
+
+    fn graph_lines(&self, diagram: &Rc<Diagram>) -> Rc<Vec<EdgeLine>> {
+        let zoom = self.graph_view.zoom;
+        let (pan_x, pan_y) = self.graph_view.pan;
+        if let Some(cached) = self.graph_view.edge_lines.borrow().as_ref()
+            && Rc::ptr_eq(&cached.diagram, diagram)
+            && cached.zoom == zoom.to_bits()
+            && cached.pan_x == pan_x.to_bits()
+            && cached.pan_y == pan_y.to_bits()
+            && cached.selected == self.graph_view.selected
+        {
+            return cached.lines.clone();
+        }
+        let selected = &self.graph_view.selected;
+        let lines: Rc<Vec<EdgeLine>> = Rc::new(
+            diagram
+                .edges
+                .iter()
+                .map(|edge| {
+                    let from = &diagram.nodes[edge.from];
+                    let to = &diagram.nodes[edge.to];
+                    let backwards = to.x < from.x;
+                    let from_x = if backwards {
+                        from.x
+                    } else {
+                        from.x + NODE_WIDTH
+                    };
+                    let to_x = if backwards { to.x + NODE_WIDTH } else { to.x };
+                    EdgeLine {
+                        from: (
+                            from_x * zoom + pan_x,
+                            (from.y + NODE_HEIGHT / 2.) * zoom + pan_y,
+                        ),
+                        to: (
+                            to_x * zoom + pan_x,
+                            (to.y + NODE_HEIGHT / 2.) * zoom + pan_y,
+                        ),
+                        uncertain: edge.candidate || edge.stale,
+                        highlighted: &from.id == selected || &to.id == selected,
+                        recursive: edge.from == edge.to,
+                        change: edge.change,
+                    }
+                })
+                .collect(),
+        );
+        *self.graph_view.edge_lines.borrow_mut() = Some(EdgeLinesCache {
+            diagram: diagram.clone(),
+            zoom: zoom.to_bits(),
+            pan_x: pan_x.to_bits(),
+            pan_y: pan_y.to_bits(),
+            selected: selected.clone(),
+            lines: lines.clone(),
+        });
+        lines
     }
 
     fn change_graph(&mut self, cx: &mut Context<Self>) {
@@ -243,11 +394,11 @@ impl Desktop {
         self.navigation_symbol = root;
         self.graph_view = GraphView {
             comparison: true,
-            comparison_pairs: Some((
-                self.data.review_key.clone(),
-                comparison_pairs.0,
-                comparison_pairs.1,
-            )),
+            comparison_pairs: Some(ComparisonPairs {
+                review: self.data.review_key.clone(),
+                added: comparison_pairs.0,
+                removed: comparison_pairs.1,
+            }),
             ..Default::default()
         };
         self.restore_graph();
@@ -309,12 +460,10 @@ impl Desktop {
             return diagram.clone();
         }
         let key = LayoutKey {
-            view: self.data.review_key.clone(),
+            identity: GraphIdentity::new(self.graph_input()),
             side: self.navigation_side.clone(),
             root: self.navigation_symbol.clone(),
             file: self.source_file.clone(),
-            relations: self.navigation.result.relations.len(),
-            nodes: self.navigation.result.nodes.len(),
             dependencies: self.graph_view.dependencies,
             comparison: self.graph_view.comparison,
             grouped: self.graph_view.grouped,
@@ -377,7 +526,9 @@ impl Desktop {
         if self.graph_view.comparison && !self.graph_view.grouped {
             let fallback;
             let (added, removed) = match &self.graph_view.comparison_pairs {
-                Some((key, added, removed)) if key == &self.data.review_key => (added, removed),
+                Some(pairs) if pairs.review == self.data.review_key => {
+                    (&pairs.added, &pairs.removed)
+                }
                 _ => {
                     fallback = comparison_pairs(&self.data.raw);
                     (&fallback.0, &fallback.1)
@@ -463,8 +614,11 @@ impl Desktop {
             _ => {
                 self.graph_view.comparison = true;
                 let (added, removed) = comparison_pairs(&self.data.raw);
-                self.graph_view.comparison_pairs =
-                    Some((self.data.review_key.clone(), added, removed));
+                self.graph_view.comparison_pairs = Some(ComparisonPairs {
+                    review: self.data.review_key.clone(),
+                    added,
+                    removed,
+                });
             }
         }
     }
@@ -479,57 +633,29 @@ impl Desktop {
             .iter()
             .find(|node| &node.id == selected)
             .cloned();
-        let lines = diagram
-            .edges
-            .iter()
-            .map(|edge| {
-                let from = &diagram.nodes[edge.from];
-                let to = &diagram.nodes[edge.to];
-                let backwards = to.x < from.x;
-                let from_x = if backwards {
-                    from.x
-                } else {
-                    from.x + NODE_WIDTH
-                };
-                let to_x = if backwards { to.x + NODE_WIDTH } else { to.x };
-                let highlighted = &from.id == selected || &to.id == selected;
-                (
-                    (
-                        from_x * zoom + pan_x,
-                        (from.y + NODE_HEIGHT / 2.) * zoom + pan_y,
-                    ),
-                    (
-                        to_x * zoom + pan_x,
-                        (to.y + NODE_HEIGHT / 2.) * zoom + pan_y,
-                    ),
-                    edge.candidate || edge.stale,
-                    highlighted,
-                    edge.from == edge.to,
-                    edge.change,
-                )
-            })
-            .collect::<Vec<_>>();
+        let lines = self.graph_lines(&diagram);
         let viewport = self.graph_view.viewport.clone();
         let edges = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 viewport.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
-                for (from, to, uncertain, highlighted, recursive, change) in lines {
-                    if from.0.max(to.0) < -100.
-                        || from.0.min(to.0) > f32::from(bounds.size.width) + 100.
-                        || from.1.max(to.1) < -100.
-                        || from.1.min(to.1) > f32::from(bounds.size.height) + 100.
+                for line in lines.iter().copied() {
+                    if line.from.0.max(line.to.0) < -100.
+                        || line.from.0.min(line.to.0) > f32::from(bounds.size.width) + 100.
+                        || line.from.1.max(line.to.1) < -100.
+                        || line.from.1.min(line.to.1) > f32::from(bounds.size.height) + 100.
                     {
                         continue;
                     }
-                    let start = bounds.origin + point(px(from.0), px(from.1));
-                    let end = bounds.origin + point(px(to.0), px(to.1));
-                    let mut path = PathBuilder::stroke(px(if highlighted { 2.5 } else { 1.3 }));
-                    if uncertain {
+                    let start = bounds.origin + point(px(line.from.0), px(line.from.1));
+                    let end = bounds.origin + point(px(line.to.0), px(line.to.1));
+                    let mut path =
+                        PathBuilder::stroke(px(if line.highlighted { 2.5 } else { 1.3 }));
+                    if line.uncertain {
                         path = path.dash_array(&[px(5.), px(4.)]);
                     }
                     path.move_to(start);
-                    if recursive {
+                    if line.recursive {
                         path.cubic_bezier_to(
                             end,
                             start + point(px(45.), px(-85.)),
@@ -546,13 +672,13 @@ impl Desktop {
                     if let Ok(path) = path.build() {
                         window.paint_path(
                             path,
-                            rgb(if change == 1 {
+                            rgb(if line.change == 1 {
                                 GREEN
-                            } else if change == -1 {
+                            } else if line.change == -1 {
                                 0xc45b50
-                            } else if highlighted {
+                            } else if line.highlighted {
                                 GREEN
-                            } else if uncertain {
+                            } else if line.uncertain {
                                 AMBER
                             } else {
                                 0x91b0a1

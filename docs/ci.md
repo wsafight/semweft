@@ -30,3 +30,16 @@ GitLab 示例将 SARIF 作为普通工件保存，未将其声明为 Code Qualit
 - SARIF 2.1.0 schema：`https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json`
 - GitHub SARIF 支持：`https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning`
 - GitLab job artifacts：`https://docs.gitlab.com/ci/jobs/job_artifacts/`
+
+## 依赖审计与维护提示
+
+主工作区与桌面使用两个独立 lockfile，审计必须分别执行：
+
+```sh
+cargo audit
+cargo audit --file crates/semweft-desktop/Cargo.lock
+```
+
+2026-11-09 使用本地 RustSec 数据库（2026-11-06 更新，1,422 条 advisory）复查：两份 lockfile 均未发现已知漏洞；桌面有 11 条 GPUI 传递依赖维护提示，涉及 `async-std`、`instant`、`paste`、`pin-utils`、`proc-macro-error2`、`rustls-pemfile`、`rustybuzz`、`ttf-parser`、`zbus_names`、`zvariant` 和 `zvariant_derive`。原先撤下的 `async-executor 1.14.0` 已升级到 `1.14.1`，当前没有 yanked 提示。
+
+这些维护提示没有被解释为已知漏洞，也没有通过全局 ignore 隐藏。后续随 GPUI 兼容升级复评；升级不能直接跨 GPUI 主版本或替换桌面渲染技术。审计结果取决于数据库日期与锁定依赖，不等于持续安全保证。

@@ -1,21 +1,158 @@
 use crate::model::{Preview, Relation, Symbol};
 use anyhow::{Context, Result, bail, ensure};
-use interprocess::local_socket::{Stream, prelude::*};
+use interprocess::{
+    ConnectWaitMode,
+    local_socket::{ConnectOptions, Stream, prelude::*},
+};
 use semweft_protocol::{DAEMON_PROTOCOL, DaemonRequest, DesktopEndpoint};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+const MAX_REQUEST_LINE: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_LINE: usize = 128 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_GRACE: Duration = Duration::from_secs(2);
+const IO_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn finish_io<T>(result: io::Result<T>, restore: io::Result<()>) -> io::Result<T> {
+    match (result, restore) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
+// Windows named pipes do not implement interprocess' synchronous timeout
+// methods. Nonblocking polling provides the same bounded behavior on Unix and
+// Windows while keeping this client synchronous.
+fn read_line_bounded(
+    stream: &mut Stream,
+    maximum: usize,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    stream.set_nonblocking(true)?;
+    let result = (|| {
+        let mut line = Vec::with_capacity(maximum.min(8192));
+        let mut chunk = [0; 8192];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "line read timed out",
+                ));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) if line.is_empty() => return Ok(None),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed in the middle of a line",
+                    ));
+                }
+                Ok(count) => {
+                    if let Some(end) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+                        if line.len().saturating_add(end) > maximum {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "line exceeds configured limit",
+                            ));
+                        }
+                        if end + 1 != count {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "multiple messages on a single-use connection",
+                            ));
+                        }
+                        line.extend_from_slice(&chunk[..end]);
+                        return Ok(Some(line));
+                    }
+                    if line.len().saturating_add(count) > maximum {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "line exceeds configured limit",
+                        ));
+                    }
+                    line.extend_from_slice(&chunk[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(
+                        IO_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    finish_io(result, stream.set_nonblocking(false))
+}
+
+fn write_all_bounded(stream: &mut Stream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let result = (|| {
+        while !bytes.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "line write timed out",
+                ));
+            }
+            match stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(
+                        IO_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })();
+    finish_io(result, stream.set_nonblocking(false))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamHealth {
+    Healthy,
+    Closed,
+}
+
+fn stream_health(stream: &mut Stream) -> Result<StreamHealth> {
+    stream
+        .set_nonblocking(true)
+        .context("daemon_unavailable: 无法配置分析服务健康检查")?;
+    let mut byte = [0];
+    let status = stream.read(&mut byte);
+    let restore = stream.set_nonblocking(false);
+    if let Err(error) = restore {
+        bail!("daemon_unavailable: 无法恢复分析服务连接：{error}");
+    }
+    match status {
+        Ok(0) => Ok(StreamHealth::Closed),
+        Ok(1) => bail!("daemon_incompatible: 租约连接出现意外协议数据"),
+        Ok(_) => unreachable!("one-byte health probe returned more than one byte"),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(StreamHealth::Healthy),
+        Err(error) => bail!("daemon_unavailable: 分析服务健康检查失败：{error}"),
+    }
+}
 
 fn field_pointer(field: &str) -> String {
     format!("/{}", field.replace('.', "/"))
@@ -105,7 +242,11 @@ fn socket(endpoint: &DesktopEndpoint) -> Result<Stream> {
         .endpoint
         .as_str()
         .to_ns_name::<interprocess::local_socket::GenericNamespaced>()?;
-    Stream::connect(name).context("daemon_unavailable: 无法连接本地分析服务")
+    ConnectOptions::new()
+        .name(name)
+        .wait_mode(ConnectWaitMode::Timeout(CONNECT_TIMEOUT))
+        .connect_sync()
+        .context("daemon_unavailable: 无法连接本地分析服务")
 }
 
 fn exchange(
@@ -115,26 +256,38 @@ fn exchange(
     args: Value,
     id: Option<String>,
 ) -> Result<Value> {
-    serde_json::to_writer(
-        &mut *stream,
-        &DaemonRequest {
-            protocol: DAEMON_PROTOCOL.into(),
-            workspace_id: endpoint.workspace_id.clone(),
-            config_hash: endpoint.config_hash.clone(),
-            method: method.into(),
-            args,
-            request_id: id,
-        },
-    )?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    let response_timeout =
+        Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60000))
+            + RESPONSE_GRACE;
+    let mut line = serde_json::to_vec(&DaemonRequest {
+        protocol: DAEMON_PROTOCOL.into(),
+        workspace_id: endpoint.workspace_id.clone(),
+        config_hash: endpoint.config_hash.clone(),
+        method: method.into(),
+        args,
+        request_id: id,
+    })?;
     ensure!(
-        !line.is_empty(),
-        "daemon_unavailable: 分析服务已断开，请刷新项目"
+        line.len() <= MAX_REQUEST_LINE,
+        "invalid_argument: 分析请求超过 {MAX_REQUEST_LINE} 字节"
     );
-    let value: Value = serde_json::from_str(&line).context("daemon_incompatible: 无效分析响应")?;
+    line.push(b'\n');
+    write_all_bounded(stream, &line, Instant::now() + WRITE_TIMEOUT)
+        .context("daemon_unavailable: 无法发送分析请求")?;
+    stream.flush()?;
+    let line = read_line_bounded(stream, MAX_RESPONSE_LINE, Instant::now() + response_timeout)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => {
+                anyhow::anyhow!("daemon_incompatible: 无效或超长分析响应：{error}")
+            }
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                anyhow::anyhow!("daemon_unavailable: 分析响应超时")
+            }
+            _ => anyhow::anyhow!("daemon_unavailable: 分析服务已断开：{error}"),
+        })?
+        .context("daemon_unavailable: 分析服务已断开，请刷新项目")?;
+    let value: Value =
+        serde_json::from_slice(&line).context("daemon_incompatible: 无效分析响应")?;
     if let Some(error) = value.get("error") {
         bail!("{error}");
     }
@@ -180,11 +333,15 @@ impl Client {
     fn endpoint(&self) -> Result<DesktopEndpoint> {
         let mut connection = self.0.connection.lock().unwrap();
         if let Some((endpoint, stream)) = connection.as_mut() {
-            stream.set_nonblocking(true)?;
-            let alive = matches!(stream.read(&mut [0]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock);
-            stream.set_nonblocking(false)?;
-            if alive {
-                return Ok(endpoint.clone());
+            match stream_health(stream) {
+                Ok(StreamHealth::Healthy) => return Ok(endpoint.clone()),
+                Ok(StreamHealth::Closed) => {
+                    *connection = None;
+                }
+                Err(error) => {
+                    *connection = None;
+                    return Err(error);
+                }
             }
         }
         let mut command = Command::new(&self.0.engine);
@@ -915,5 +1072,93 @@ mod tests {
             "1/6 capturing",
             "the stage is preserved after cancellation"
         );
+    }
+
+    #[cfg(unix)]
+    fn stream_pair() -> (Stream, std::os::unix::net::UnixStream) {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            interprocess::os::unix::uds_local_socket::Stream::from(stream).into(),
+            peer,
+        )
+    }
+
+    fn test_endpoint() -> DesktopEndpoint {
+        DesktopEndpoint {
+            protocol: DAEMON_PROTOCOL.into(),
+            workspace: PathBuf::from("/workspace"),
+            workspace_id: "test-workspace".into(),
+            config_hash: "test-config".into(),
+            endpoint: "test-endpoint".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consecutive_endpoint_calls_reuse_a_healthy_lease_without_bootstrap() {
+        let mut client = Client::new(Path::new("/missing-repository"), Path::new("/workspace"));
+        Arc::get_mut(&mut client.0).unwrap().engine = PathBuf::from("/missing-semweft-engine");
+        let (stream, mut peer) = stream_pair();
+        let endpoint = test_endpoint();
+        *client.0.connection.lock().unwrap() = Some((endpoint.clone(), stream));
+        for _ in 0..4 {
+            assert_eq!(client.endpoint().unwrap().endpoint, endpoint.endpoint);
+        }
+        peer.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            peer.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "healthy calls must not send another lease request"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_probe_distinguishes_eof_from_unexpected_protocol_data() {
+        let (mut stream, mut peer) = stream_pair();
+        peer.write_all(b"!").unwrap();
+        let error = stream_health(&mut stream).unwrap_err();
+        assert!(error.to_string().starts_with("daemon_incompatible:"));
+        drop(peer);
+        assert_eq!(stream_health(&mut stream).unwrap(), StreamHealth::Closed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_exchange_times_out_when_live_daemon_does_not_respond() {
+        let (mut stream, _peer) = stream_pair();
+        let started = Instant::now();
+        let error = exchange(
+            &mut stream,
+            &test_endpoint(),
+            "status",
+            json!({"timeout_ms":20}),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("分析响应超时"));
+        assert!(
+            started.elapsed() < RESPONSE_GRACE + Duration::from_secs(1),
+            "response must remain bounded by the request budget plus IPC grace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_response_reader_bounds_empty_and_oversized_lines() {
+        let (mut stream, peer) = stream_pair();
+        drop(peer);
+        assert!(
+            read_line_bounded(&mut stream, 8, Instant::now() + Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+
+        let (mut stream, mut peer) = stream_pair();
+        peer.write_all(b"123456789").unwrap();
+        let error =
+            read_line_bounded(&mut stream, 8, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

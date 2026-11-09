@@ -253,14 +253,24 @@ pub fn run(
     workspace: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Result<Value> {
-    let event = payload["hook_event_name"].as_str().unwrap_or("");
-    if !matches!(event, "PreToolUse" | "PostToolUse") {
-        bail!("invalid_argument: hook_event_name must be PreToolUse or PostToolUse");
-    }
     // Failing closed is the default. `SEMWEFT_HOOK_ON_ERROR=warn` lets infrastructure
     // errors (daemon down, bad config) warn instead of blocking every edit; a guard
     // decision of `block` still blocks.
     let fail_open = std::env::var("SEMWEFT_HOOK_ON_ERROR").is_ok_and(|mode| mode == "warn");
+    run_with_error_policy(payload, host, workspace, config_path, fail_open)
+}
+
+fn run_with_error_policy(
+    payload: &Value,
+    host: &str,
+    workspace: Option<&Path>,
+    config_path: Option<&Path>,
+    fail_open: bool,
+) -> Result<Value> {
+    let event = payload["hook_event_name"].as_str().unwrap_or("");
+    if !matches!(event, "PreToolUse" | "PostToolUse") {
+        bail!("invalid_argument: hook_event_name must be PreToolUse or PostToolUse");
+    }
     let (block, message) = analyze(payload, host, workspace, config_path).unwrap_or_else(|error| {
         if fail_open {
             (
@@ -302,6 +312,26 @@ mod tests {
             "block"
         );
     }
+    #[test]
+    fn pre_and_post_tool_errors_fail_closed_by_default() {
+        for event in ["PreToolUse", "PostToolUse"] {
+            let output =
+                run_with_error_policy(&json!({"hook_event_name":event}), "test", None, None, false)
+                    .unwrap();
+            assert!(
+                output["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains("failed closed")
+            );
+            if event == "PreToolUse" {
+                assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "deny");
+            } else {
+                assert_eq!(output["decision"], "block");
+            }
+        }
+    }
+
     #[test]
     fn paths_cannot_escape_through_parent_or_symlink() {
         let temp = tempfile::tempdir().unwrap();

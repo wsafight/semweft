@@ -1,4 +1,3 @@
-use crate::sync::MutexExt;
 use crate::{
     engine::StoredView,
     query::{self, QueryService},
@@ -8,11 +7,14 @@ use semweft_core::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Cursor, Read, Seek, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
+
+const MAX_REVISION_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REVISION_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -26,20 +28,25 @@ pub(crate) fn command(root: &Path) -> Command {
     ]);
     cmd
 }
-pub(crate) fn head_revision(root: &Path) -> String {
-    command(root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_else(|| "unavailable".into())
+
+fn command_output(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+    crate::process::output(command(root).args(args), deadline)
 }
-fn run(root: &Path, args: &[&str]) -> Result<String> {
-    let output = command(root)
-        .args(args)
-        .output()
-        .context("invalid_argument: Git unavailable")?;
+
+pub(crate) fn head_revision(root: &Path) -> String {
+    command_output(
+        root,
+        &["rev-parse", "--verify", "HEAD"],
+        query::operation_deadline(),
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    .unwrap_or_else(|| "unavailable".into())
+}
+
+fn run_with_deadline(root: &Path, args: &[&str], deadline: Instant) -> Result<String> {
+    let output = command_output(root, args, deadline)?;
     if !output.status.success() {
         bail!(
             "invalid_argument: Git selector failed: {}",
@@ -52,9 +59,7 @@ fn run(root: &Path, args: &[&str]) -> Result<String> {
 /// Run Git with the shared external-tool policy: spooled streams, process-group
 /// termination and the query deadline. Used by callers that need the raw output.
 pub fn output(root: &Path, args: &[&str], deadline: Instant) -> Result<String> {
-    let mut cmd = command(root);
-    cmd.args(args);
-    let output = crate::process::output(&mut cmd, deadline)?;
+    let output = command_output(root, args, deadline)?;
     if !output.status.success() {
         bail!(
             "invalid_argument: Git failed: {}",
@@ -63,11 +68,12 @@ pub fn output(root: &Path, args: &[&str], deadline: Instant) -> Result<String> {
     }
     Ok(String::from_utf8(output.stdout)?)
 }
-fn revision(root: &Path, name: &str) -> Result<String> {
+
+fn revision_with_deadline(root: &Path, name: &str, deadline: Instant) -> Result<String> {
     if name.is_empty() || name == "WORKTREE" {
         bail!("invalid_argument: invalid revision selector");
     }
-    run(
+    run_with_deadline(
         root,
         &[
             "rev-parse",
@@ -75,18 +81,27 @@ fn revision(root: &Path, name: &str) -> Result<String> {
             "--end-of-options",
             &format!("{name}^{{commit}}"),
         ],
+        deadline,
     )
 }
+
 pub fn diff_selectors(root: &Path, spec: &str) -> Result<Value> {
+    diff_selectors_with_deadline(root, spec, query::operation_deadline())
+}
+
+pub fn diff_selectors_with_deadline(root: &Path, spec: &str, deadline: Instant) -> Result<Value> {
     let (base, head) = if spec == "WORKTREE" {
-        (revision(root, "HEAD")?, json!({"kind":"workspace"}))
+        (
+            revision_with_deadline(root, "HEAD", deadline)?,
+            json!({"kind":"workspace"}),
+        )
     } else if let Some((a, b)) = spec.split_once("...") {
         if a.is_empty() || b.is_empty() || b.contains("..") {
             bail!("invalid_argument: diff range needs two revisions");
         }
-        let a = revision(root, a)?;
-        let b = revision(root, b)?;
-        let bases = run(root, &["merge-base", "--all", &a, &b])?;
+        let a = revision_with_deadline(root, a, deadline)?;
+        let b = revision_with_deadline(root, b, deadline)?;
+        let bases = run_with_deadline(root, &["merge-base", "--all", &a, &b], deadline)?;
         if bases.lines().count() != 1 {
             bail!("invalid_argument: no unique merge base");
         }
@@ -96,32 +111,104 @@ pub fn diff_selectors(root: &Path, spec: &str) -> Result<Value> {
             bail!("invalid_argument: diff range needs two revisions");
         }
         (
-            revision(root, a)?,
-            json!({"kind":"revision","revision":revision(root,b)?}),
+            revision_with_deadline(root, a, deadline)?,
+            json!({"kind":"revision","revision":revision_with_deadline(root,b,deadline)?}),
         )
     } else {
-        (revision(root, spec)?, json!({"kind":"workspace"}))
+        (
+            revision_with_deadline(root, spec, deadline)?,
+            json!({"kind":"workspace"}),
+        )
     };
     Ok(json!({"base":{"kind":"revision","revision":base},"head":head}))
 }
 
+fn parse_revision_batch(
+    objects: &[(String, String)],
+    bytes: Vec<u8>,
+    deadline: Instant,
+) -> Result<BTreeMap<String, SourceFile>> {
+    // This is an in-memory cursor over bounded, completed process output, not a
+    // pipe. Neither header nor content reads can wait for a cooperating child.
+    let mut output = BufReader::new(Cursor::new(bytes));
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for (path, _) in objects {
+        query::check_deadline(deadline)?;
+        let mut header = String::new();
+        output.read_line(&mut header)?;
+        if header.len() > 4096 {
+            bail!("internal_error: oversized Git object header");
+        }
+        let len = header
+            .split_whitespace()
+            .nth(2)
+            .context("internal_error: malformed object header")?
+            .parse::<usize>()?;
+        if len > MAX_REVISION_OBJECT_BYTES {
+            bail!(
+                "invalid_argument: revision object {path} exceeds the {} byte object limit",
+                MAX_REVISION_OBJECT_BYTES
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(len)
+            .context("invalid_argument: revision content size overflow")?;
+        if total_bytes > MAX_REVISION_CONTENT_BYTES {
+            bail!(
+                "invalid_argument: revision objects exceed the {} byte aggregate limit",
+                MAX_REVISION_CONTENT_BYTES
+            );
+        }
+        // The declared object and aggregate sizes are validated before this
+        // allocation, independently of the process spool cap.
+        let mut bytes = vec![0; len];
+        output.read_exact(&mut bytes)?;
+        let mut newline = [0];
+        output.read_exact(&mut newline)?;
+        if newline != *b"\n" {
+            bail!("internal_error: malformed Git object terminator");
+        }
+        files.insert(
+            path.clone(),
+            SourceFile::new(
+                String::from_utf8(bytes)
+                    .with_context(|| format!("invalid_argument: non-UTF-8 input {path}"))?,
+            ),
+        );
+    }
+    query::check_deadline(deadline)?;
+    Ok(files)
+}
+
 fn capture_revision(service: &QueryService, sha: &str, deadline: Instant) -> Result<StoredView> {
-    let resolved = service.engine.state.locked().resolved.clone();
+    let resolved = query::lock_bounded(&service.engine.state, deadline, "revision state")?
+        .resolved
+        .clone();
     let root = &resolved.root;
-    let prefix = run(root, &["rev-parse", "--show-prefix"])?;
-    let output = command(root)
-        .args(["ls-tree", "--full-tree", "-r", "-z", sha])
-        .output()?;
+    let prefix = run_with_deadline(root, &["rev-parse", "--show-prefix"], deadline)?;
+    let output = command_output(root, &["ls-tree", "--full-tree", "-r", "-z", sha], deadline)?;
     if !output.status.success() {
         bail!("invalid_argument: cannot read revision tree");
     }
     let exclude = crate::config::exclusions(&resolved.config.workspace.exclude)?;
     let protected = resolved.config.guard.path_globs()?;
-    let historical_config = run(
+    let historical_config = match run_with_deadline(
         &resolved.root,
         &["show", &format!("{sha}:{prefix}semweft.toml")],
-    )
-    .ok();
+        deadline,
+    ) {
+        Ok(config) => Some(config),
+        Err(error) => {
+            // A missing historical config is optional; cancellation and timeout
+            // are not and must not be converted into absent guard evidence.
+            let code = query::error_value(&error)["error"]["code"].clone();
+            if code == "timeout" || code == "cancelled" {
+                return Err(error);
+            }
+            None
+        }
+    };
     let historical_config = historical_config
         .as_deref()
         .map(toml::from_str::<crate::config::Config>);
@@ -134,6 +221,7 @@ fn capture_revision(service: &QueryService, sha: &str, deadline: Instant) -> Res
         .unwrap_or_else(globset::GlobSet::empty);
     let mut objects = vec![];
     for entry in output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        query::check_deadline(deadline)?;
         let text = std::str::from_utf8(entry).context("invalid_argument: non-UTF-8 Git path")?;
         let (header, path) = text
             .split_once('\t')
@@ -204,48 +292,24 @@ fn capture_revision(service: &QueryService, sha: &str, deadline: Instant) -> Res
             objects.push((path.to_owned(), fields[2].to_owned()));
         }
     }
-    let mut child = command(root)
+    let mut input = tempfile::tempfile()?;
+    for (_, oid) in &objects {
+        query::check_deadline(deadline)?;
+        writeln!(input, "{oid}")?;
+    }
+    input.rewind()?;
+    let mut command = command(root);
+    command
         .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut files = BTreeMap::new();
-    let result = (|| -> Result<()> {
-        for (path, oid) in &objects {
-            query::check_cancelled()?;
-            if Instant::now() >= deadline {
-                bail!("timeout: revision capture exceeded query deadline");
-            }
-            writeln!(input, "{oid}")?;
-            input.flush()?;
-            let mut header = String::new();
-            output.read_line(&mut header)?;
-            let len = header
-                .split_whitespace()
-                .nth(2)
-                .context("internal_error: malformed object header")?
-                .parse::<usize>()?;
-            let mut bytes = vec![0; len];
-            output.read_exact(&mut bytes)?;
-            let mut newline = [0];
-            output.read_exact(&mut newline)?;
-            files.insert(
-                path.clone(),
-                SourceFile::new(
-                    String::from_utf8(bytes)
-                        .with_context(|| format!("invalid_argument: non-UTF-8 input {path}"))?,
-                ),
-            );
-        }
-        Ok(())
-    })();
-    drop(input);
-    let _ = child.kill();
-    let _ = child.wait();
-    result?;
+        .stdin(Stdio::from(input));
+    let output = crate::process::output(&mut command, deadline)?;
+    if !output.status.success() {
+        bail!(
+            "invalid_argument: cannot read revision objects: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut files = parse_revision_batch(&objects, output.stdout, deadline)?;
     let root_manifest: toml::Value = toml::from_str(
         files
             .get("Cargo.toml")
@@ -377,7 +441,9 @@ fn capture_revision(service: &QueryService, sha: &str, deadline: Instant) -> Res
             serde_json::to_string(&crate::go::build_environment(&resolved)?)?,
         );
     }
-    service.engine.publish_revision(manifest)
+    service
+        .engine
+        .publish_revision_with_deadline(manifest, deadline)
 }
 fn select(
     service: &QueryService,
@@ -390,8 +456,12 @@ fn select(
         .context("invalid_argument: selector must be an object")?;
     match selector["kind"].as_str() {
         Some("revision") if keys.len() == 2 && keys.contains_key("revision") => {
-            let root = service.engine.state.locked().resolved.root.clone();
-            let sha = revision(&root, selector["revision"].as_str().unwrap())?;
+            let root = query::lock_bounded(&service.engine.state, deadline, "revision state")?
+                .resolved
+                .root
+                .clone();
+            let sha =
+                revision_with_deadline(&root, selector["revision"].as_str().unwrap(), deadline)?;
             capture_revision(service, &sha, deadline)
         }
         Some("snapshot")
@@ -404,8 +474,11 @@ fn select(
                 selector["semantic_epoch"].as_u64(),
             )?;
             if let Some(commit) = selector["commit_context"].as_str() {
-                let root = service.engine.state.locked().resolved.root.clone();
-                let commit = revision(&root, commit)?;
+                let root = query::lock_bounded(&service.engine.state, deadline, "revision state")?
+                    .resolved
+                    .root
+                    .clone();
+                let commit = revision_with_deadline(&root, commit, deadline)?;
                 let context = capture_revision(service, &commit, deadline)?;
                 if context.view.snapshot.manifest.files != stored.view.snapshot.manifest.files
                     || context.view.snapshot.manifest.binary_files
@@ -419,7 +492,7 @@ fn select(
             Ok(stored)
         }
         Some("workspace") if !base && keys.len() == 1 => {
-            service.engine.scan(false)?;
+            service.engine.scan_with_deadline(false, deadline)?;
             Ok(service.engine.bind(&json!({}), deadline)?.0)
         }
         _ => bail!("invalid_argument: invalid diff selector; base cannot be workspace"),
@@ -579,9 +652,15 @@ pub fn impact(service: &QueryService, args: &Value, deadline: Instant) -> Result
         let keys = selector.as_object().unwrap();
         match selector["kind"].as_str() {
             Some("revision") if keys.len() == 2 && keys.contains_key("revision") => {
-                let root = service.engine.state.locked().resolved.root.clone();
-                selector["revision"] =
-                    json!(revision(&root, selector["revision"].as_str().unwrap())?);
+                let root = query::lock_bounded(&service.engine.state, deadline, "revision state")?
+                    .resolved
+                    .root
+                    .clone();
+                selector["revision"] = json!(revision_with_deadline(
+                    &root,
+                    selector["revision"].as_str().unwrap(),
+                    deadline,
+                )?);
             }
             Some("snapshot")
                 if keys.contains_key("snapshot_id")
@@ -593,8 +672,13 @@ pub fn impact(service: &QueryService, args: &Value, deadline: Instant) -> Result
                     selector["semantic_epoch"].as_u64(),
                 )?;
                 if let Some(commit) = selector["commit_context"].as_str() {
-                    let root = service.engine.state.locked().resolved.root.clone();
-                    selector["commit_context"] = json!(revision(&root, commit)?);
+                    let root =
+                        query::lock_bounded(&service.engine.state, deadline, "revision state")?
+                            .resolved
+                            .root
+                            .clone();
+                    selector["commit_context"] =
+                        json!(revision_with_deadline(&root, commit, deadline)?);
                 }
             }
             Some("workspace") if side == "head" && keys.len() == 1 => {}

@@ -1,10 +1,10 @@
 //! TypeScript/JavaScript syntax candidates. No lexical or type binding is inferred.
 use semweft_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser, Tree};
 
 pub const PARSER_VERSION: &str =
-    "tree-sitter-typescript@0.23;tree-sitter-javascript@0.25;extractor@0.3-anonymous-owners";
+    "tree-sitter-typescript@0.23;tree-sitter-javascript@0.25;extractor@0.4-private-fields";
 pub fn is_source(path: &str) -> bool {
     [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
         .iter()
@@ -67,7 +67,15 @@ impl WebParser {
                     .parse(&file.content, None)
                     .ok_or("parse_cancelled")?,
             };
-            extract(tree.root_node(), path, file, &[], None, &mut file_facts);
+            let mut context = ExtractionContext::default();
+            extract(
+                tree.root_node(),
+                path,
+                file,
+                None,
+                &mut file_facts,
+                &mut context,
+            );
             file_facts
                 .skeletons
                 .insert(path.clone(), file.file_hash.clone());
@@ -101,13 +109,20 @@ fn span(n: Node<'_>) -> Span {
 fn text<'a>(n: Node<'_>, file: &'a SourceFile) -> &'a str {
     &file.content[n.byte_range()]
 }
+#[derive(Default)]
+struct ExtractionContext {
+    scope: Vec<String>,
+    declaration_spans: BTreeSet<Span>,
+    call_spans: BTreeSet<Span>,
+}
+
 fn extract(
     n: Node<'_>,
     path: &str,
     file: &SourceFile,
-    scope: &[String],
     owner: Option<&str>,
     facts: &mut SyntaxFacts,
+    context: &mut ExtractionContext,
 ) {
     if n.is_error() || n.is_missing() {
         facts.diagnostics.push(Diagnostic {
@@ -196,9 +211,13 @@ fn extract(
         "variable_declarator" if owner.is_none() => Some("static"),
         _ => None,
     };
-    let mut nested = scope.to_vec();
+    let scope_len = context.scope.len();
     let mut caller = owner.map(str::to_owned);
-    if let (Some(kind), Some(name)) = (kind, n.child_by_field_name("name").or(synthetic_name)) {
+    let declaration_name = n
+        .child_by_field_name("property")
+        .or_else(|| n.child_by_field_name("name"))
+        .or(synthetic_name);
+    if let (Some(kind), Some(name)) = (kind, declaration_name) {
         // Destructuring does not declare a single symbol with the pattern as its name.
         if synthetic_name.is_some()
             || matches!(
@@ -220,8 +239,8 @@ fn extract(
             } else {
                 text(name, file).to_owned()
             };
-            nested.push(name_text.clone());
-            let qualified = format!("{path}::{}", nested.join("::"));
+            context.scope.push(name_text.clone());
+            let qualified = format!("{path}::{}", context.scope.join("::"));
             let id = identity("sym", &[&qualified, kind, &name.start_byte().to_string()]);
             let body = n
                 .child_by_field_name("body")
@@ -230,6 +249,8 @@ fn extract(
                 [n.start_byte()..body.map_or(n.end_byte(), |b| b.start_byte())]
                 .trim()
                 .to_owned();
+            let name_span = span(name);
+            context.declaration_spans.insert(name_span);
             facts.symbols.push(Symbol {
                 symbol_id: id.clone(),
                 name: name_text,
@@ -238,7 +259,7 @@ fn extract(
                 file: path.into(),
                 file_hash: file.file_hash.clone(),
                 span: span(default_export.unwrap_or(n)),
-                name_span: span(name),
+                name_span,
                 signature,
             });
             let declaration = n
@@ -303,6 +324,7 @@ fn extract(
             _ => (function, CallKind::Indirect),
         };
         let pos = span(target);
+        context.call_spans.insert(pos);
         facts.calls.push(CallSite {
             callsite_id: identity(
                 "call",
@@ -324,12 +346,14 @@ fn extract(
     }
     if matches!(
         n.kind(),
-        "identifier" | "type_identifier" | "property_identifier" | "shorthand_property_identifier"
-    ) && !facts
-        .symbols
-        .iter()
-        .any(|s| s.file == path && s.name_span == span(n))
+        "identifier"
+            | "type_identifier"
+            | "property_identifier"
+            | "private_property_identifier"
+            | "shorthand_property_identifier"
+    ) && !context.declaration_spans.contains(&span(n))
     {
+        let occurrence_span = span(n);
         let mut kind = if n.kind() == "type_identifier" {
             "type"
         } else {
@@ -360,25 +384,22 @@ fn extract(
             }
             ancestor = p.parent();
         }
-        if facts
-            .calls
-            .iter()
-            .any(|c| c.file == path && c.span == span(n))
-        {
+        if context.call_spans.contains(&occurrence_span) {
             kind = "call";
         }
         facts.occurrences.push(Occurrence {
             name: text(n, file).into(),
             file: path.into(),
-            span: span(n),
+            span: occurrence_span,
             kind: kind.into(),
             enclosing_symbol_id: caller.clone(),
         });
     }
     let mut cursor = n.walk();
     for child in n.named_children(&mut cursor) {
-        extract(child, path, file, &nested, caller.as_deref(), facts);
+        extract(child, path, file, caller.as_deref(), facts, context);
     }
+    context.scope.truncate(scope_len);
 }
 
 #[cfg(test)]
@@ -681,6 +702,34 @@ mod extraction_tests {
     }
 
     #[test]
+    fn javascript_field_definitions_use_property_names() {
+        let facts = analyze(&[(
+            "src/fields.js",
+            "class Shop {\n  price = 1;\n  #cost = 2;\n  total() { return this.price + this.#cost; }\n}\n",
+        )]);
+        assert!(
+            !facts
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "parse_error"),
+            "{:?}",
+            facts.diagnostics
+        );
+        for name in ["price", "#cost"] {
+            let field = symbol(&facts, name);
+            assert_eq!(field.kind, "field");
+            assert_eq!(field.qualified_name, format!("src/fields.js::Shop::{name}"));
+            assert!(
+                !facts
+                    .occurrences
+                    .iter()
+                    .any(|occurrence| occurrence.span == field.name_span),
+                "field declaration {name} must not also be an occurrence"
+            );
+        }
+    }
+
+    #[test]
     fn test_scope_follows_directory_and_filename_markers() {
         let facts = analyze(&[
             ("test/api.test.ts", "export function first() {}\n"),
@@ -782,6 +831,66 @@ mod extraction_tests {
     }
 
     #[test]
+    fn private_property_occurrences_cover_reads_writes_updates_and_calls() {
+        let facts = analyze(&[(
+            "src/private.js",
+            "class Counter {\n  #value = 0;\n  #method() { return this.#value; }\n  write(value) { this.#value = value; }\n  update() { this.#value++; }\n  call() { return this.#method(); }\n}\n",
+        )]);
+        let values = facts
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.name == "#value")
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 3, "{values:#?}");
+        assert_eq!(
+            values
+                .iter()
+                .filter(|occurrence| occurrence.kind == "read")
+                .count(),
+            1
+        );
+        assert_eq!(
+            values
+                .iter()
+                .filter(|occurrence| occurrence.kind == "write")
+                .count(),
+            2
+        );
+        for occurrence in values {
+            let owner = match occurrence.span.start.line {
+                3 => "#method",
+                4 => "write",
+                5 => "update",
+                line => panic!("unexpected #value occurrence at line {line}: {occurrence:#?}"),
+            };
+            assert_eq!(
+                occurrence.enclosing_symbol_id.as_deref(),
+                Some(symbol(&facts, owner).symbol_id.as_str())
+            );
+        }
+        let method_references = facts
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.name == "#method")
+            .collect::<Vec<_>>();
+        assert_eq!(method_references.len(), 1, "{method_references:#?}");
+        let method_reference = method_references[0];
+        assert_eq!(method_reference.kind, "call");
+        assert_eq!(method_reference.span.start.line, 6);
+        assert_eq!(
+            method_reference.enclosing_symbol_id.as_deref(),
+            Some(symbol(&facts, "call").symbol_id.as_str())
+        );
+        let call = facts
+            .calls
+            .iter()
+            .find(|call| call.expression == "this.#method")
+            .unwrap();
+        assert_eq!(call.kind, CallKind::Method);
+        assert_eq!(call.span, method_reference.span);
+    }
+
+    #[test]
     fn tsx_jsx_is_parsed_with_the_tsx_grammar() {
         let facts = analyze(&[(
             "src/view.tsx",
@@ -828,6 +937,77 @@ mod extraction_tests {
         assert_eq!(forward.calls, reverse.calls);
         assert_eq!(forward.occurrences, reverse.occurrences);
         assert_eq!(forward.diagnostics, reverse.diagnostics);
+    }
+
+    #[test]
+    fn span_indexes_are_file_local_across_cold_and_cached_extraction() {
+        let mut manifest = manifest(&[
+            ("a.js", "function value() {}\ntarget();\n"),
+            ("b.js", "         value;\ntarget;\n"),
+        ]);
+        let value_span = Span {
+            start: Position {
+                line: 1,
+                column: 10,
+            },
+            end: Position {
+                line: 1,
+                column: 15,
+            },
+        };
+        let target_span = Span {
+            start: Position { line: 2, column: 1 },
+            end: Position { line: 2, column: 7 },
+        };
+        let assert_file_local_spans = |facts: &SyntaxFacts| {
+            assert!(
+                !facts
+                    .occurrences
+                    .iter()
+                    .any(|occurrence| occurrence.file == "a.js" && occurrence.name == "value"),
+                "the declaration span must exclude only its own identifier"
+            );
+            let a_target = facts
+                .occurrences
+                .iter()
+                .find(|occurrence| occurrence.file == "a.js" && occurrence.name == "target")
+                .unwrap();
+            assert_eq!(a_target.span, target_span);
+            assert_eq!(a_target.kind, "call");
+            for name in ["value", "target"] {
+                let occurrence = facts
+                    .occurrences
+                    .iter()
+                    .find(|occurrence| occurrence.file == "b.js" && occurrence.name == name)
+                    .unwrap_or_else(|| panic!("missing b.js {name} occurrence"));
+                assert_eq!(
+                    occurrence.kind, "read",
+                    "cross-file span pollution for {name}"
+                );
+                assert_eq!(
+                    occurrence.span,
+                    if name == "value" {
+                        value_span
+                    } else {
+                        target_span
+                    }
+                );
+            }
+        };
+
+        let mut parser = WebParser::new().unwrap();
+        let first = parser.analyze(&manifest).unwrap();
+        assert_file_local_spans(&first);
+        let cached = parser.analyze(&manifest).unwrap();
+        assert_eq!(cached, first);
+        assert_eq!(parser.files_extracted, 0);
+        manifest.files.insert(
+            "b.js".into(),
+            SourceFile::new("         value;\ntarget;\n// reextract\n"),
+        );
+        let mixed_cache = parser.analyze(&manifest).unwrap();
+        assert_eq!(parser.files_extracted, 1);
+        assert_file_local_spans(&mixed_cache);
     }
 
     #[test]

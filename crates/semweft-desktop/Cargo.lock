@@ -167,9 +167,9 @@ dependencies = [
 
 [[package]]
 name = "async-executor"
-version = "1.14.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96bf972d85afc50bf5ab8fe2d54d1586b4e0b46c97c50a0c9e71e2f7bcd812a"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
 dependencies = [
  "async-task",
  "concurrent-queue",
@@ -1823,9 +1823,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-rsx"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a330d93e44a713f47d3bc18a44a95c78fccc8cffc1c4de5ac116755f6f8d4e5"
+checksum = "4d077e7e58fd09a91651124304fd70364360d8d8d4e1154dd2ffd84bc32fa90e"
 dependencies = [
  "gpui-rsx-core",
  "proc-macro2",
@@ -1835,9 +1835,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-rsx-core"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28414120b66efdfeedbfd117227e15b57dcd6dad3523210d0594bf4d6eb25665"
+checksum = "80438c259b0991119c87b6ca37d88939f8918044583f98146853516921649084"
 dependencies = [
  "proc-macro2",
  "quote",

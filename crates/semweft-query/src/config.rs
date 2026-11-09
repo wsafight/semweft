@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_CONFIG: &str = "schema_version = \"0.1\"\n\n[workspace]\nroot = \".\"\nexclude = [\"target/**\", \".git/**\", \".semweft/**\"]\nrespect_gitignore = true\n\n[index]\ndependency_depth = 0\n\n[context]\ntokenizer = \"estimated\"\n\n[daemon]\nidle_timeout_ms = 60000\n";
@@ -403,39 +404,79 @@ pub fn members(root: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+fn trust_deadline() -> Instant {
+    crate::query::bound_deadline(Instant::now() + Duration::from_secs(5))
+}
+
 impl Resolved {
     pub fn analysis_hash(&self) -> String {
         digest(serde_json::to_vec(&json!({"workspace":self.config.workspace,"dependency_depth":self.config.index.dependency_depth,"tokenizer":self.config.context.tokenizer,"go":self.config.go})).unwrap())
     }
     fn trust_identity(&self) -> Result<String> {
+        self.trust_identity_with(Path::new("git"), trust_deadline())
+    }
+    fn trust_identity_with(&self, git: &Path, deadline: Instant) -> Result<String> {
         // Git identity is independent of HEAD; changing remotes invalidates trust.
-        let output = std::process::Command::new("git")
+        let mut command = std::process::Command::new(git);
+        command
             .arg("-c")
             .arg("core.fsmonitor=false")
             .args(["config", "--local", "--get-regexp", "remote\\..*\\.url"])
-            .current_dir(&self.root)
-            .output();
-        let remotes = output
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-            .unwrap_or_default();
+            .current_dir(&self.root);
+        let output = crate::process::output(&mut command, deadline).map_err(|error| {
+            if error.to_string().starts_with("timeout:")
+                || error.to_string().starts_with("cancelled:")
+            {
+                error
+            } else {
+                error.context("index_store_error: cannot execute Git to enumerate remotes")
+            }
+        })?;
+        let remotes = if output.status.success() {
+            output.stdout
+        } else if (output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty())
+            || (output.status.code() == Some(128)
+                && output.stdout.is_empty()
+                && String::from_utf8_lossy(&output.stderr).trim()
+                    == "fatal: --local can only be used inside a git repository")
+        {
+            // Silent status 1 means no matches. Git also has an explicit diagnostic for
+            // non-repository workspaces, which have no local remotes. Every other error
+            // (including an unrecognized message with either status) fails closed.
+            vec![]
+        } else {
+            bail!(
+                "index_store_error: cannot enumerate Git remotes (status {}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        };
         Ok(identity(
             "repo",
             &[self.root.to_string_lossy().as_ref(), &digest(remotes)],
         ))
     }
-    pub fn trusted(&self) -> Result<bool> {
+    fn trusted_with(&self, git: &Path, deadline: Instant) -> Result<bool> {
         let path = self.config_dir.join("trust.json");
         if !path.exists() {
             return Ok(false);
         }
         let records: Value = serde_json::from_slice(&fs::read(path)?)
             .context("index_store_error: invalid trust records")?;
-        Ok(records
+        let Some(id) = records
             .get(self.root.to_string_lossy().as_ref())
             .and_then(Value::as_str)
-            .is_some_and(|id| self.trust_identity().is_ok_and(|current| current == id)))
+        else {
+            return Ok(false);
+        };
+        // An unavailable identity check is not ordinary revocation: preserve its
+        // diagnostic while every caller continues to deny trusted execution on error.
+        Ok(self.trust_identity_with(git, deadline)? == id)
+    }
+    pub fn trusted(&self) -> Result<bool> {
+        self.trusted_with(Path::new("git"), trust_deadline())
     }
     pub fn trust(&self, revoke: bool) -> Result<Value> {
         private_dir(&self.config_dir)?;
@@ -598,6 +639,98 @@ mod tests {
                 .to_string()
                 .contains("missing Cargo member")
         );
+    }
+
+    #[cfg(unix)]
+    fn no_remote_trusted_workspace() -> (tempfile::TempDir, Resolved) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"trust\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut resolved = resolve(Some(&root), None).unwrap();
+        resolved.config_dir = temp.path().join("config");
+        resolved.trust(false).unwrap();
+        assert!(resolved.trusted().unwrap());
+        (temp, resolved)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_remote_trust_fails_closed_when_git_cannot_spawn() {
+        let (_temp, resolved) = no_remote_trusted_workspace();
+        let missing = resolved.root.join("missing-git");
+        let error = resolved
+            .trust_identity_with(&missing, trust_deadline())
+            .unwrap_err();
+        assert!(error.to_string().starts_with("index_store_error:"));
+        let error = resolved
+            .trusted_with(&missing, trust_deadline())
+            .unwrap_err();
+        assert!(error.to_string().starts_with("index_store_error:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_remote_trust_fails_closed_when_remote_enumeration_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, resolved) = no_remote_trusted_workspace();
+        let git = resolved.root.join("failing-git");
+        fs::write(
+            &git,
+            "#!/bin/sh\necho 'remote enumeration failed' >&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = resolved
+            .trust_identity_with(&git, trust_deadline())
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot enumerate Git remotes"));
+        let error = resolved.trusted_with(&git, trust_deadline()).unwrap_err();
+        assert!(error.to_string().contains("cannot enumerate Git remotes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_remote_trust_propagates_an_expired_git_deadline_without_waiting() {
+        let (_temp, resolved) = no_remote_trusted_workspace();
+        let expired = Instant::now() - Duration::from_millis(1);
+        let error = resolved
+            .trust_identity_with(Path::new("git"), expired)
+            .unwrap_err();
+        assert!(error.to_string().starts_with("timeout:"));
+        let error = resolved
+            .trusted_with(Path::new("git"), expired)
+            .unwrap_err();
+        assert!(error.to_string().starts_with("timeout:"));
+    }
+
+    #[test]
+    fn workspaces_without_a_git_repository_have_no_local_remotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"no-git\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut resolved = resolve(Some(&root), None).unwrap();
+        resolved.config_dir = temp.path().join("config");
+        resolved.trust(false).unwrap();
+        assert!(resolved.trusted().unwrap());
     }
 
     #[test]

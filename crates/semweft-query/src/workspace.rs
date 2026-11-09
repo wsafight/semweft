@@ -266,7 +266,7 @@ mod tests {
         assert!(is_source("cmd/main.go"));
         assert!(!is_source("README.md"));
         assert!(!is_source("Cargo.toml"));
-        assert!(!is_source("src/lib.ts"));
+        assert_eq!(is_source("src/lib.ts"), cfg!(feature = "web-experimental"));
     }
 
     #[test]

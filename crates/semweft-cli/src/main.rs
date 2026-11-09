@@ -663,11 +663,8 @@ async fn run(cli: &Cli) -> Result<Option<Value>> {
         } => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(*wait_ms);
             loop {
-                let status = daemon::call(
-                    &resolved,
-                    "__review_status",
-                    json!({"review_id":review_id}),
-                )?;
+                let status =
+                    daemon::call(&resolved, "__review_status", json!({"review_id":review_id}))?;
                 let changed = status["revision"]
                     .as_u64()
                     .is_some_and(|revision| revision > *after_revision)
@@ -1424,5 +1421,48 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Report { input } if input.as_path() == std::path::Path::new("verify.json"))
         );
+    }
+
+    #[test]
+    fn documented_review_arch_contract_and_html_commands_parse() {
+        for args in [
+            &[
+                "semweft",
+                "review",
+                "create",
+                "--diff",
+                "origin/main...HEAD",
+                "--format",
+                "json",
+                "--open",
+            ][..],
+            &["semweft", "review", "open", "review_example"][..],
+            &[
+                "semweft",
+                "arch-check",
+                "--baseline",
+                ".semweft/arch-baseline.json",
+            ][..],
+            &["semweft", "contract-impact", "--diff", "origin/main"][..],
+            &[
+                "semweft",
+                "impact",
+                "--diff",
+                "origin/main...HEAD",
+                "--all-pages",
+                "--format",
+                "json",
+            ][..],
+            &[
+                "semweft",
+                "report",
+                "--input",
+                "impact.json",
+                "--format",
+                "html",
+            ][..],
+        ] {
+            Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        }
     }
 }

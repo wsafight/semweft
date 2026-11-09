@@ -1,6 +1,6 @@
 # GPUI + gpui-rsx 桌面工作台
 
-使用 **GPUI 0.2.2 + gpui-rsx 0.11.0** 原生渲染。布局、节点、列表、矩阵、工具栏和交互使用 `rsx!`；有向边使用 GPUI canvas，长列表使用原生虚拟列表。中文输入法通过 `EntityInputHandler` 接入。依赖升级和实际问题记录见 [gpui-rsx 反馈](../../docs/gpui-rsx-feedback.md)。
+使用 **GPUI 0.2.2 + gpui-rsx 0.12.1** 原生渲染，`gpui-rsx-core` 同步锁定为 0.12.1。布局、节点、列表、矩阵、工具栏和交互使用 `rsx!`；有向边使用 GPUI canvas，长列表使用原生虚拟列表。中文输入法通过 `EntityInputHandler` 接入。依赖升级和实际问题记录见 [gpui-rsx 反馈](../../docs/gpui-rsx-feedback.md)。
 
 ## 构建与启动
 
@@ -73,6 +73,7 @@ python3 crates/semweft-desktop/scripts/install.py \
 cargo fmt --manifest-path crates/semweft-desktop/Cargo.toml -- --check
 cargo clippy --locked --manifest-path crates/semweft-desktop/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/semweft-desktop/Cargo.toml
+crates/semweft-desktop/target/debug/semweft-desktop --check-text
 # 原生检查十一页、交互图与对照状态、IME/action、异步定义与分析查询；完成后自动退出
 crates/semweft-desktop/target/debug/semweft-desktop --check-ui --data target/desktop-preview/data.json
 # 同一回归检查后停留在工作区概览，窗口保持打开
@@ -83,6 +84,10 @@ crates/semweft-desktop/target/debug/semweft-desktop --check-source target/deskto
 crates/semweft-desktop/target/debug/semweft-desktop --check-navigation target/desktop-preview/data.json
 ```
 
+固定快照检查必须查询捕获时对应的索引。使用 `SEMWEFT_CACHE_DIR`、`SEMWEFT_CONFIG_DIR` 和 `SEMWEFT_DESKTOP_DATA_DIR` 隔离原生检查时，先由同一应用包、同一组目录执行 `--capture <workspace> <data.json>`，再用完全相同的目录运行上述检查；换成空缓存后读取旧 `snapshot_id` 会按设计返回 `snapshot_expired`，不能据此放宽固定快照校验。
+
+2026-11-09 最终验证：桌面 54 项测试及格式、严格 Clippy 通过；发布脚本 28 项 Python 回归通过。重新构建并 ad-hoc 签名的应用包在同一全新隔离运行时完成捕获后，原生文本、11 页 UI、常驻服务、固定源码和调用/引用导航五项检查全部通过并正常退出。详细版本与 GPUI 上游维护提示见[桌面验证记录](../../docs/desktop.md#6-最终验证记录2026-11-09)。
+
 消费端回归覆盖动态 key、数值默认值、异构片段、Tailwind 比例、InteractiveText 回调，另有图布局边界/循环/聚合、报告分页合并、双侧源码身份和会话兼容测试。引擎端测试历史源码分页，不允许新文件内容或错误 epoch 混入旧快照。
 
-输入组件改编自 GPUI 0.2.2 Apache-2.0 示例，见 [许可](licenses/GPUI-APACHE-2.0.txt)。
+输入组件改编自 GPUI 0.2.2 Apache-2.0 示例，见 [GPUI 许可](licenses/GPUI-APACHE-2.0.txt)；gpui-rsx 的 MIT 许可见 [GPUI-RSX-MIT.txt](licenses/GPUI-RSX-MIT.txt)。应用包会一并包含这两份声明。Semweft 自身的开源许可仍未确定，不能由这些第三方许可推断。

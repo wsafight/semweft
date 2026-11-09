@@ -6,7 +6,7 @@
 
 Semweft 用 Rust 构建，把语法解析、语义索引和构建信息组织为可追溯的代码图，帮助 Agent 减少漏改，也帮助开发者核查改动依据。Semweft 自身不调用模型：不接入 Agent 时，开发者同样可以直接用 CLI 与报告看懂项目结构、复核改动，不产生 Token 费用。
 
-- **核心形态**：分析引擎 + MCP Server + CLI；CLI 同时提供 JSON 与面向人的文本、Markdown、依赖图（Mermaid/DOT）输出，v0.3 增加静态 HTML 报告；桌面审查台（gpui-kit）在核心查询闭环验证后交付，展示影响证据、规则结果和待人工确认项
+- **核心形态**：分析引擎 + MCP Server + CLI + macOS 桌面审查台；CLI 同时提供 JSON 与面向人的文本、Markdown、静态 HTML、依赖图（Mermaid/DOT）输出；桌面使用 GPUI + gpui-rsx 原生渲染，展示影响证据、规则结果和待人工确认项
 
 - **差异化假设**：结果带来源、确定性、新鲜度和分析范围；语法事实增量可查目标为 P95 500ms；上下文按预算返回可核查的源码证据；后续将 Thrift、Protobuf 契约与业务代码使用点关联。效果和性能均需基准验证
 
@@ -16,7 +16,7 @@ Semweft 用 Rust 构建，把语法解析、语义索引和构建信息组织为
 |---|---|
 |产品名称|Semweft；命令、crate、包和配置使用 semweft，公开命名核查见[命名与公开核查](docs/product.md#5-产品命名与公开核查)|
 |文档组织|按主题拆分于 docs/，见下方文档地图|
-|技术栈|Rust（引擎、CLI、MCP）；后续桌面端评估 gpui-kit，gpui-rsx 可选|
+|技术栈|Rust（引擎、CLI、MCP）；macOS 桌面端使用 GPUI + gpui-rsx|
 |开源许可|引擎和 CLI 计划采用 Apache-2.0（暂定）；企业版授权与开源边界待定，见[路线图](docs/roadmap.md)第 4 节|
 
 ---

@@ -1,4 +1,23 @@
 use super::*;
+use crate::model::Relation;
+
+fn relation_destination(
+    data: &Preview,
+    relation: &Relation,
+    navigation_side: &str,
+) -> Option<(String, usize, String)> {
+    let side = if relation.side.is_empty() {
+        navigation_side
+    } else {
+        &relation.side
+    };
+    data.verify_location_on(&relation.location, side).ok()?;
+    Some((
+        relation.location.file.clone(),
+        relation.location.line,
+        side.to_owned(),
+    ))
+}
 
 impl Desktop {
     pub(super) fn close_source_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -241,7 +260,11 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.navigation.finish(generation) {
+                let finished = match &result {
+                    Ok(_) => this.navigation.finish(generation),
+                    Err(_) => this.navigation.fail(generation),
+                };
+                if !finished {
                     return;
                 }
                 match result {
@@ -436,7 +459,7 @@ impl Desktop {
                 let relation = &this.navigation.result.relations[index];
                 rsx! {
                     <div id={("nav-relation", index)} class="h-[44px] px-3 border-b cursor-pointer flex gap-2 items-center bg-white" border_color={rgb(LINE)} hoverClass="bg-[#f3f6fa]"
-                        onClick={cx.listener(move |this, _, _, cx| { let location = this.navigation.result.relations[index].location.clone(); let side = this.navigation_side.clone(); if this.data.verify_location_on(&location, &side).is_ok() { this.open_side(location.file, location.line, &side, true, cx); this.page = Page::Files; } else { this.message = "关联位置与捕获源码不一致".into(); cx.notify(); } })}>
+                        onClick={cx.listener(move |this, _, _, cx| { let relation = this.navigation.result.relations[index].clone(); if let Some((file, line, side)) = relation_destination(&this.data, &relation, &this.navigation_side) { this.open_side(file, line, &side, true, cx); this.page = Page::Files; } else { this.message = "关联位置与捕获源码不一致".into(); cx.notify(); } })}>
                         <Badge label={relation.kind.clone()} color={GREEN} background={MINT} />
                         <div class="flex-1 min-w-0 truncate" text_size={px(11.)}>{format!("{} → {} · {}:{}", relation.from_name, relation.to_name, relation.location.file, relation.location.line)}</div>
                         <Badge label={format!("{} · {}", relation.certainty, relation.freshness)} color={AMBER} background={0xfbf4dfu32} />
@@ -611,5 +634,54 @@ impl Desktop {
                 {...self.session.bookmarks.is_empty().then(|| rsx! { <div class="border rounded-xl bg-white" border_color={rgb(LINE)}><EmptyState label="在源码中点击书签图标，或按 ⌘D 收藏当前位置" /></div> })}
             </div>
         }.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Location;
+    use std::collections::BTreeMap;
+
+    fn relation(file: &str, source: &str, side: &str, line: usize) -> Relation {
+        Relation {
+            side: side.into(),
+            location: Location {
+                file: file.into(),
+                line,
+                column: 1,
+                file_hash: semweft_shared::digest(source),
+            },
+            ..Relation::default()
+        }
+    }
+
+    #[test]
+    fn relation_destinations_use_each_side_and_only_legacy_rows_fall_back() {
+        let base_source = "fn base_only() {}\n";
+        let head_source = "fn head_only() {}\n";
+        let data = Preview {
+            base_sources: BTreeMap::from([("base.rs".into(), base_source.into())]),
+            sources: BTreeMap::from([("head.rs".into(), head_source.into())]),
+            ..Preview::default()
+        };
+
+        let base =
+            relation_destination(&data, &relation("base.rs", base_source, "base", 1), "head")
+                .expect("Base-only relation should open on Base");
+        assert_eq!(base, ("base.rs".into(), 1, "base".into()));
+
+        let head =
+            relation_destination(&data, &relation("head.rs", head_source, "head", 1), "base")
+                .expect("Head-only relation should open on Head");
+        assert_eq!(head, ("head.rs".into(), 1, "head".into()));
+
+        let legacy = relation_destination(&data, &relation("head.rs", head_source, "", 1), "head")
+            .expect("Legacy relation should use the navigation side");
+        assert_eq!(legacy.2, "head");
+        assert!(
+            relation_destination(&data, &relation("base.rs", base_source, "", 1), "head").is_none(),
+            "Legacy fallback must not make a missing Head file valid"
+        );
     }
 }

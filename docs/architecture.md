@@ -111,7 +111,7 @@ idle_timeout_ms = 60000
 |---|---|---|
 |语法解析|tree-sitter|多语言、增量、容错|
 |语义索引|SCIP 批量导入 + 常驻语义后端按需查询|SCIP 用于冷启动与后续 CI 共享索引；Rust 后端评估 LSP 与内嵌 ra_ap_*，接入方式及进程隔离独立验证，见语言支持第 5 节|
-|Git|gitoxide|纯 Rust，读取历史和 diff 性能好|
+|Git|系统 Git，经共享有界进程封装调用|捕获 revision、读取对象和生成 diff；统一超时、取消及输出上限|
 |全文检索|tantivy|BM25，嵌入式；随混合检索引入，不进入 v0.1|
 |向量检索|评估 fastembed-rs 或 candle 加 HNSW|后续可选；需固定权重与 tokenizer，并说明原生运行时依赖和首次下载|
 |图存储|评估紧凑邻接表与 redb；RocksDB 为可选候选|比较快照、增量写入、内存和查询基准后决定；不预设自研更快|
@@ -119,10 +119,10 @@ idle_timeout_ms = 60000
 |文件监听|notify|跨平台|
 |MCP|官方 Rust SDK（rmcp）|v0.1 仅交付 stdio 桥接；SDK 的 Streamable HTTP 能力在后续按需求评估，与团队版 HTTP API 分别排期|
 |CLI 和后续 TUI|clap；后续评估 ratatui|首版只交付 CLI|
-|桌面端|评估 gpui-kit；gpui-rsx 为可选候选|先验证列表、规则与代码视图，图视图后续自绘|
+|桌面端|GPUI + gpui-rsx|当前交付 macOS 原生工作台；布局、节点和交互使用 RSX，有向边使用 GPUI canvas，长列表使用虚拟列表|
 |Python 绑定|后续评估 PyO3、maturin|按真实集成需求排期，不进入首版|
 
-**桌面选型门槛**：gpui-kit 与 gpui-rsx 是候选，交付前固定仓库、版本和平台矩阵，验证输入、代码浏览、列表与布局性能。维护人数和支持平台需按选定版本核实，不以未经核查的人数判断作为事实。核心视图先验证 gpui-kit 原生写法，gpui-rsx 仅在有明确收益时引入；桌面端只访问公开查询服务，不拖延引擎、CLI 和 MCP。
+**桌面实现边界**：当前固定 GPUI 与 gpui-rsx 版本并完成 macOS 消费端及原生视图回归；依赖升级须重新验证输入、代码浏览、列表和布局。其他平台尚未交付，不能由上游支持矩阵推断本项目已经可用。桌面端只访问公开查询服务和本地审查控制入口，不链接引擎的采集、语言与存储实现。
 
 ---
 
@@ -169,7 +169,7 @@ semweft/
 ├── semweft-cli              # 命令、daemon IPC、MCP 和测量宿主（TUI 后续）
 ├── semweft-daemon           # 常驻服务、文件监听、多客户端共享；本地信任和审查控制
 ├── semweft-server           # HTTP / gRPC API（团队版）
-└── semweft-desktop          # 桌面审查台（gpui-kit；gpui-rsx 可选）
+└── semweft-desktop          # macOS 桌面审查台（GPUI + gpui-rsx）
 ```
 
 **语言为什么拆成独立 crate**：每种语言的 tree-sitter 语法文件（parser.c）体积大，编译慢；各语言语法的升级节奏不同；各语言的错误诊断应独立；crate 拆分本身不提供进程崩溃隔离，原生解析器故障需另行评估进程或沙箱边界；社区贡献者只需要关注一个 crate；测试可以按语言独立运行。拆分按名称解析和类型系统是否相同来划分，TypeScript 和 JavaScript、C 和 C++ 可以共享适配基础，但名称解析与类型差异必须分别实现并验收；crate 合并不表示语言规则相同。SCIP 格式和语言无关，统一由 semweft-scip 导入；Bazel 这类跨语言的构建系统放在 semweft-build。

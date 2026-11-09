@@ -13,7 +13,13 @@ use gpui::{
 };
 use gpui_rsx::{rsx, rsx_fragment};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 mod analysis_view;
 mod components;
@@ -28,7 +34,7 @@ mod rsx_compat_tests;
 mod shell;
 use components::{
     ActionButton, Badge, CodeText, DetailField, EmptyState, EvidencePanel, FileBadge, Icon,
-    IconButton, PanelHeader, QueryToolbar, Section, StatCard, SymbolBadge,
+    IconButton, PanelHeader, QueryToolbar, Section, StatCard, SymbolBadge, next_index,
 };
 use file_tree::FileTree;
 use page_state::PageState;
@@ -78,6 +84,107 @@ enum Tab {
     Impacts,
     Changes,
     Gaps,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QueryKey {
+    query: String,
+    workspace: PathBuf,
+    review: String,
+    snapshot: String,
+}
+
+impl QueryKey {
+    fn current(desktop: &Desktop) -> Self {
+        Self {
+            query: desktop.search_text.clone(),
+            workspace: desktop.data.workspace.clone(),
+            review: desktop.data.review_key.clone(),
+            snapshot: desktop.data.symbols.snapshot_id.clone(),
+        }
+    }
+
+    fn matches(&self, desktop: &Desktop) -> bool {
+        self.matches_input(
+            &desktop.search_text,
+            &desktop.data.workspace,
+            &desktop.data.review_key,
+            &desktop.data.symbols.snapshot_id,
+        )
+    }
+
+    fn matches_input(&self, query: &str, workspace: &Path, review: &str, snapshot: &str) -> bool {
+        self.query == query
+            && self.workspace == workspace
+            && self.review == review
+            && self.snapshot == snapshot
+    }
+}
+
+struct QueryCache<T> {
+    key: QueryKey,
+    value: Rc<T>,
+}
+
+struct OverviewModule {
+    module: usize,
+    symbols: Vec<usize>,
+}
+
+struct QueryTerms {
+    words: Vec<String>,
+}
+
+impl QueryTerms {
+    fn new(query: &str) -> Self {
+        Self {
+            words: query.split_whitespace().map(str::to_lowercase).collect(),
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        let value = value.to_lowercase();
+        self.words.iter().all(|word| value.contains(word))
+    }
+
+    fn matches_fields<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        let fields = fields
+            .into_iter()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        self.words
+            .iter()
+            .all(|word| fields.iter().any(|field| field.contains(word)))
+    }
+}
+
+fn review_source_location(
+    tab: Tab,
+    rows: &[crate::model::ImpactRow],
+    changes: &[crate::model::Change],
+    visible: &[usize],
+    selected: usize,
+    side: &str,
+) -> Option<crate::model::Location> {
+    if !visible.contains(&selected) {
+        return None;
+    }
+    match tab {
+        Tab::Impacts => rows
+            .get(selected)?
+            .on_side(side)
+            .map(|relation| relation.location.clone()),
+        Tab::Changes => {
+            let change = changes.get(selected)?;
+            let symbol = match side {
+                "base" => change.base_symbol.as_ref(),
+                "head" => change.head_symbol.as_ref(),
+                _ => None,
+            }?;
+            Some(symbol.location.clone())
+        }
+        Tab::Gaps => None,
+    }
 }
 
 #[derive(Clone)]
@@ -209,9 +316,12 @@ struct Desktop {
     search_text: String,
     search_hits: Vec<SearchHit>,
     search_total: usize,
+    symbol_filter: RefCell<Option<QueryCache<Vec<usize>>>>,
+    overview_modules: RefCell<Option<QueryCache<Vec<OverviewModule>>>>,
     file_tree: FileTree,
     collapsed_folders: BTreeSet<String>,
     file_scroll: UniformListScrollHandle,
+    symbol_scroll: UniformListScrollHandle,
     outline_visible: bool,
     source_file: String,
     source_line: usize,
@@ -346,9 +456,12 @@ impl Desktop {
             search_text: String::new(),
             search_hits: vec![],
             search_total: 0,
+            symbol_filter: RefCell::default(),
+            overview_modules: RefCell::default(),
             file_tree,
             collapsed_folders,
             file_scroll: UniformListScrollHandle::new(),
+            symbol_scroll: UniformListScrollHandle::new(),
             outline_visible,
             source_file,
             source_line: 1,
@@ -657,7 +770,8 @@ impl Desktop {
                     </div>
                     <div base={muted("名称匹配产生候选；词法绑定、宏展开及外部消费者需进一步核查。")} class="mt-1" text_size={px(10.)} />
                 </div>
-                <button id="show-gaps" class="cursor-pointer" text_size={px(11.)} text_color={rgb(AMBER)}
+                <button id="show-gaps" class="cursor-pointer rounded-md px-1" text_size={px(11.)} text_color={rgb(AMBER)}
+                    focusable tabIndex={0} focusClass="bg-[#eee4ca]"
                     onClick={cx.listener(|this, _, _, cx| { this.page = Page::Review; this.tab = Tab::Gaps; this.selected = 0; cx.notify(); })}>
                     {"查看缺口  →"}
                 </button>
@@ -673,7 +787,16 @@ impl Desktop {
         ];
         rsx! {
             <div class="flex items-center justify-between mb-3 p-3 border rounded-xl bg-white flex-shrink-0" border_color={rgb(LINE)}>
-                <div class="flex gap-1">
+                <div id="review-tab-strip" class="flex gap-1"
+                    onKeyDown={cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() { return; }
+                        let tabs = [Tab::Impacts, Tab::Changes, Tab::Gaps];
+                        let current = tabs.iter().position(|tab| *tab == this.tab);
+                        if let Some(index) = next_index(current, tabs.len(), &event.keystroke.key) {
+                            this.tab = tabs[index]; this.selected = 0;
+                            cx.stop_propagation(); cx.notify();
+                        }
+                    })}>
                     {for (tab, title, count) in tabs {
                         <ActionButton id={SharedString::from(title)} activeIf={self.tab == tab}
                             onClick={cx.listener(move |this, _, _, cx| { this.tab = tab; this.selected = 0; cx.notify(); })}>
@@ -699,6 +822,74 @@ impl Desktop {
             2 => scope == "test",
             _ => true,
         }
+    }
+
+    fn review_visible_indices(&self) -> Vec<usize> {
+        match self.tab {
+            Tab::Impacts => self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    self.scope_matches(&row.preferred().scope)
+                        && (!self.unread || !self.marks.decisions.contains_key(&row.key))
+                })
+                .map(|(index, _)| index)
+                .collect(),
+            Tab::Changes => self
+                .data
+                .impact
+                .changes
+                .iter()
+                .enumerate()
+                .filter(|(_, change)| {
+                    change
+                        .symbol()
+                        .is_some_and(|symbol| self.scope_matches(&symbol.scope))
+                })
+                .map(|(index, _)| index)
+                .collect(),
+            Tab::Gaps => Vec::new(),
+        }
+    }
+
+    fn move_review_selection(&mut self, key: &str) -> bool {
+        let visible = self.review_visible_indices();
+        let current = visible.iter().position(|index| *index == self.selected);
+        let Some(position) = next_index(current, visible.len(), key) else {
+            return false;
+        };
+        self.selected = visible[position];
+        true
+    }
+
+    fn open_review_selection(&mut self, cx: &mut Context<Self>) {
+        let location = review_source_location(
+            self.tab,
+            &self.rows,
+            &self.data.impact.changes,
+            &self.review_visible_indices(),
+            self.selected,
+            self.side,
+        );
+        let Some(location) = location else {
+            self.message = "所选条目在当前筛选和源码侧没有可打开的位置".into();
+            return;
+        };
+        if self.data.verify_location_on(&location, self.side).is_err() {
+            self.message = "条目位置与当前捕获源码不一致".into();
+            return;
+        }
+        self.open_side(location.file.clone(), location.line, self.side, true, cx);
+        self.page = Page::Files;
+    }
+
+    fn handle_review_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if key == "enter" {
+            self.open_review_selection(cx);
+            return true;
+        }
+        self.move_review_selection(key)
     }
 
     fn review_list(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -729,6 +920,7 @@ impl Desktop {
                         {for (index, r, source, status) in rows {
                             <div key={index} class="px-4 py-4 border-b cursor-pointer flex items-center gap-3" border_color={rgb(LINE)}
                                 bg={rgb(if index == self.selected { 0xeef6f1 } else { 0xffffff })} hoverClass="bg-[#f3f6fa]"
+                                focusable tabIndex={0} focusClass="bg-[#dcebe4]"
                                 onClick={cx.listener(move |this, _, _, cx| { this.selected = index; this.side = "head"; cx.notify(); })}>
                                 <div class="rounded-md w-[30px] h-[32px] flex items-center justify-center" text_size={px(16.)} text_color={rgb(GREEN)} bg={rgb(MINT)}>{"ƒ"}</div>
                                 <div class="flex-1 min-w-0">
@@ -763,6 +955,7 @@ impl Desktop {
                         {for (index, symbol, kind) in symbols {
                             <div key={index} class="p-4 border-b cursor-pointer" border_color={rgb(LINE)}
                                 bg={rgb(if index == self.selected { 0xeef6f1 } else { 0xffffff })} hoverClass="bg-[#f3f6fa]"
+                                focusable tabIndex={0} focusClass="bg-[#dcebe4]"
                                 onClick={cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); })}>
                                 <div class="font-semibold truncate" text_size={px(12.)}>{symbol.qualified_name.clone()}</div>
                                 <div base={muted(format!("{}:{} · {}", symbol.location.file, symbol.location.line, kind))} class="mt-2" />
@@ -795,8 +988,14 @@ impl Desktop {
         let count = items.len();
         rsx! {
             <div class="flex-1 min-w-0 flex flex-col min-h-0">
-                <PanelHeader title="符号与关联路径" />
+                <PanelHeader title="符号与关联路径"><span text_size={px(10.)} text_color={rgb(MUTED)}>{"↑↓ 选择 · Enter 打开"}</span></PanelHeader>
                 <div id="review-scroll" class="overflow-y-scroll flex-1 min-h-0"
+                    focusable tabIndex={0}
+                    onKeyDown={cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if !event.keystroke.modifiers.modified() && this.handle_review_key(&event.keystroke.key, cx) {
+                            cx.stop_propagation(); cx.notify();
+                        }
+                    })}
                     when={(count == 0, |list| list.child(rsx! { <EmptyState label="当前筛选没有匹配条目" /> }))}>
                     {for item in items { {item} }}
                 </div>
@@ -889,8 +1088,9 @@ impl Desktop {
                     <div base={muted("需要更多确定性时，可在 CLI 显式授权并运行语义索引。")} class="mt-4" />
                 </div>
             }.into_any_element(),
-            Tab::Changes => self.data.impact.changes.get(self.selected).and_then(|change|
-                if self.side == "base" { change.base_symbol.as_ref() } else { change.head_symbol.as_ref() })
+            Tab::Changes => self.data.impact.changes.get(self.selected)
+                .filter(|change| change.symbol().is_some_and(|symbol| self.scope_matches(&symbol.scope)))
+                .and_then(|change| if self.side == "base" { change.base_symbol.as_ref() } else { change.head_symbol.as_ref() })
                 .map(|symbol| self.symbol_details(symbol, self.side, cx))
                 .unwrap_or_else(|| rsx! {
                     <div class="p-4">{self.side_switcher(cx)}<div base={muted("此侧不存在该符号")} class="mt-4" /></div>
@@ -943,7 +1143,45 @@ impl Desktop {
         }.into_any_element()
     }
 
+    fn overview_modules(&self) -> Rc<Vec<OverviewModule>> {
+        if let Some(cached) = self.overview_modules.borrow().as_ref()
+            && cached.key.matches(self)
+        {
+            return cached.value.clone();
+        }
+        let terms = QueryTerms::new(&self.search_text);
+        let mut by_file = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        for (index, symbol) in self.data.symbols.symbols.iter().enumerate() {
+            let indices = by_file.entry(&symbol.location.file).or_default();
+            if indices.len() < 4 {
+                indices.push(index);
+            }
+        }
+        let modules = self
+            .data
+            .map
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| terms.matches(&module.path))
+            .map(|(module, definition)| OverviewModule {
+                module,
+                symbols: by_file
+                    .get(definition.path.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        let value = Rc::new(modules);
+        *self.overview_modules.borrow_mut() = Some(QueryCache {
+            key: QueryKey::current(self),
+            value: value.clone(),
+        });
+        value
+    }
+
     fn overview(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let modules = self.overview_modules();
         rsx! {
             <div id="overview-scroll" class="overflow-y-scroll flex-1 min-h-0">
                 <div class="p-5 rounded-xl bg-white border mb-4" border_color={rgb(LINE)}>
@@ -963,15 +1201,16 @@ impl Desktop {
                 </div>
                 <div class="flex items-center gap-2 mb-3"><Icon name="layers" color={GREEN} /><div class="font-semibold" text_size={px(13.)}>{"模块与核心符号"}</div><div class="flex-1" />{muted("选择模块，查看符号")}</div>
                 <div class="grid grid-cols-2 gap-3">
-                    {for (index, module) in self.data.map.modules.iter().enumerate().filter(|(_, module)| self.matches(&module.path)) {
-                        <div id={("module", index)} class="p-4 rounded-xl border bg-white cursor-pointer min-w-0" border_color={rgb(LINE)} hoverClass="bg-[#f8fafc]"
-                            onClick={cx.listener(move |this, _, _, cx| {
+                    {for (card, module) in modules.iter().map(|card| (card, &self.data.map.modules[card.module])) {
+                        <div id={("module", card.module)} class="p-4 rounded-xl border bg-white cursor-pointer min-w-0" border_color={rgb(LINE)} hoverClass="bg-[#f8fafc]"
+                            focusable tabIndex={0} focusClass="border-[#267b62] bg-[#eef6f2]"
+                            onClick={cx.listener({ let index = card.module; move |this, _, _, cx| {
                                 let path = &this.data.map.modules[index].path;
                                 this.selected = this.data.symbols.symbols.iter().position(|symbol| &symbol.location.file == path).unwrap_or(0);
                                 this.page = Page::Symbols; cx.notify();
-                            })}>
+                            }})}>
                             <div class="flex items-center gap-2 mb-3"><FileBadge path={module.path.clone()} /><div class="font-medium truncate flex-1" text_size={px(12.)}>{module.path.clone()}</div><Badge label={module.symbol_count.to_string()} /></div>
-                            {for symbol in self.data.symbols.symbols.iter().filter(|symbol| symbol.location.file == module.path).take(4) {
+                            {for symbol in card.symbols.iter().map(|index| &self.data.symbols.symbols[*index]) {
                                 <div class="flex items-center gap-2 mt-2"><SymbolBadge kind={symbol.kind.clone()} /><div class="truncate" text_size={px(11.)} text_color={rgb(MUTED)}>{symbol.qualified_name.rsplit("::").next().unwrap_or(&symbol.qualified_name).to_owned()}</div></div>
                             }}
                         </div>
@@ -981,21 +1220,50 @@ impl Desktop {
         }.into_any_element()
     }
 
-    fn symbols(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn visible_symbols(&self) -> Rc<Vec<usize>> {
+        if let Some(cached) = self.symbol_filter.borrow().as_ref()
+            && cached.key.matches(self)
+        {
+            return cached.value.clone();
+        }
+        let terms = QueryTerms::new(&self.search_text);
         let visible = self
             .data
             .symbols
             .symbols
             .iter()
             .enumerate()
-            .filter(|(_, s)| {
-                self.matches(&format!(
-                    "{} {} {}",
-                    s.qualified_name, s.kind, s.location.file
-                ))
+            .filter(|(_, symbol)| {
+                terms.matches_fields([
+                    symbol.qualified_name.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.location.file.as_str(),
+                ])
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
+        let value = Rc::new(visible);
+        *self.symbol_filter.borrow_mut() = Some(QueryCache {
+            key: QueryKey::current(self),
+            value: value.clone(),
+        });
+        value
+    }
+
+    fn move_symbol_selection(&mut self, key: &str) -> bool {
+        let visible = self.visible_symbols();
+        let current = visible.iter().position(|index| *index == self.selected);
+        let Some(position) = next_index(current, visible.len(), key) else {
+            return false;
+        };
+        self.selected = visible[position];
+        self.symbol_scroll
+            .scroll_to_item(position, ScrollStrategy::Center);
+        true
+    }
+
+    fn symbols(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let visible = self.visible_symbols();
         let count = visible.len();
         let active = visible
             .iter()
@@ -1008,6 +1276,7 @@ impl Desktop {
                 rsx! {
                     <div id={("symbol", index)} class="w-full min-w-0 px-4 h-[64px] flex items-center gap-3 border-b cursor-pointer" border_color={rgb(LINE)}
                         bg={rgb(if Some(index) == active { 0xeef6f1 } else { 0xffffff })} hoverClass="bg-[#f3f6fa]"
+                        focusable tabIndex={0} focusClass="bg-[#dcebe4]"
                         onClick={cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); })}>
                         <SymbolBadge kind={symbol.kind.clone()} />
                         <div class="flex-1 min-w-0">
@@ -1018,11 +1287,17 @@ impl Desktop {
                     </div>
                 }
             }).collect::<Vec<_>>()
-        }));
+        })).track_scroll(self.symbol_scroll.clone());
         rsx! {
             <div class="flex flex-1 min-h-0 border rounded-xl overflow-hidden bg-white" border_color={rgb(LINE)}>
-                <div class="flex flex-col flex-1 min-h-0 min-w-0">
-                    <PanelHeader title="所有符号" count={SharedString::from(count.to_string())}><span text_size={px(10.)} text_color={rgb(MUTED)}>{"⌘T 搜索"}</span></PanelHeader>
+                <div id="symbol-results" class="flex flex-col flex-1 min-h-0 min-w-0"
+                    focusable tabIndex={0}
+                    onKeyDown={cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if !event.keystroke.modifiers.modified() && this.move_symbol_selection(&event.keystroke.key) {
+                            cx.stop_propagation(); cx.notify();
+                        }
+                    })}>
+                    <PanelHeader title="所有符号" count={SharedString::from(count.to_string())}><span text_size={px(10.)} text_color={rgb(MUTED)}>{"⌘T 搜索 · ↑↓ 选择"}</span></PanelHeader>
                     <div base={list} class="flex-1 min-h-0" />
                     {...(count == 0).then(|| rsx! { <EmptyState label="没有匹配的符号" /> })}
                 </div>
@@ -1504,4 +1779,85 @@ fn check_shortcuts(view: Entity<Desktop>, step: usize, window: &mut Window) {
         check_shortcuts(view, step + 1, window);
     });
     window.refresh();
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::{Tab, review_source_location};
+    use crate::model::{Change, ImpactRow, Location, Relation, Symbol};
+
+    fn location(file: &str) -> Location {
+        Location {
+            file: file.into(),
+            line: 7,
+            ..Default::default()
+        }
+    }
+
+    fn symbol(file: &str) -> Symbol {
+        Symbol {
+            location: location(file),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn review_enter_respects_filters_and_side_identity() {
+        let rows = vec![ImpactRow {
+            key: "row".into(),
+            sides: vec![
+                Relation {
+                    side: "head".into(),
+                    location: location("head-relation.rs"),
+                    ..Default::default()
+                },
+                Relation {
+                    side: "base".into(),
+                    location: location("base-relation.rs"),
+                    ..Default::default()
+                },
+            ],
+        }];
+        let changes = vec![
+            Change {
+                head_symbol: Some(symbol("head-only.rs")),
+                ..Default::default()
+            },
+            Change {
+                base_symbol: Some(symbol("base-change.rs")),
+                head_symbol: Some(symbol("head-change.rs")),
+                ..Default::default()
+            },
+        ];
+
+        assert!(
+            review_source_location(Tab::Impacts, &rows, &changes, &[1], 0, "head").is_none(),
+            "a filtered-out row must not be opened"
+        );
+        for (side, expected) in [("head", "head-relation.rs"), ("base", "base-relation.rs")] {
+            assert_eq!(
+                review_source_location(Tab::Impacts, &rows, &changes, &[0], 0, side)
+                    .unwrap()
+                    .file,
+                expected
+            );
+        }
+        assert_eq!(
+            review_source_location(Tab::Changes, &rows, &changes, &[1], 1, "base")
+                .unwrap()
+                .file,
+            "base-change.rs"
+        );
+        assert_eq!(
+            review_source_location(Tab::Changes, &rows, &changes, &[1], 1, "head")
+                .unwrap()
+                .file,
+            "head-change.rs"
+        );
+        assert!(
+            review_source_location(Tab::Changes, &rows, &changes, &[0], 0, "base").is_none(),
+            "a head-only change must not reuse head coordinates on the base side"
+        );
+        assert!(review_source_location(Tab::Gaps, &rows, &changes, &[0], 0, "head").is_none());
+    }
 }
